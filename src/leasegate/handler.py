@@ -36,6 +36,7 @@ INTERNAL_ERROR = -32603
 
 MAX_RUN_LEN = 256        # keeps keys far below DynamoDB's 2 KB partition-key limit
 MAX_STEP = 999_999       # STEP#%06d sorts correctly up to here
+MAX_REQUEST_BYTES = 1_000_000  # same bound as an upstream response
 FORWARD_CONNECT_S = 2    # forward.py connect timeout
 DDB_CONNECT_S, DDB_READ_S, DDB_ATTEMPTS = 1, 2, 3
 JOURNAL_WRITE_S = DDB_ATTEMPTS * (DDB_CONNECT_S + DDB_READ_S) + 1  # all SDK attempts plus backoff (and conflict retries)
@@ -43,6 +44,7 @@ FUNCTION_TIMEOUT_S = 20  # infra/stack.py sets the gateway Lambda's timeout from
 
 # Everything else (resources/*, prompts/*, sampling/*, ...) is refused: it would bypass policy and budget.
 PASSTHROUGH = {"initialize", "ping", "tools/list"}
+FORWARDED_META = ("progressToken",)  # MCP metadata a tool server may use; never business values
 NOTIFICATIONS = {"notifications/initialized", "notifications/cancelled"}
 
 
@@ -95,6 +97,14 @@ def rpc_error(msg_id, code, message, data=None):
     # The marker tells the bridge this error is the gateway's own, not a tool's recorded outcome.
     err = {"code": code, "message": message, "data": {**(data or {}), "leasegate/gateway": True}}
     return {"jsonrpc": "2.0", "id": msg_id, "error": err}
+
+
+def _strip_marker(error):
+    """A tool server must not forge the gateway's marker: the bridge would treat a settled step as unresolved."""
+    data = error.get("data") if isinstance(error, dict) else None
+    if isinstance(data, dict) and "leasegate/gateway" in data:
+        return {**error, "data": {k: v for k, v in data.items() if k != "leasegate/gateway"}}
+    return error
 
 
 class Gateway:
@@ -261,8 +271,11 @@ class Gateway:
             return refuse(RETRYABLE, "not enough time left in this invocation; retry the same step")
 
         idem_key = f"{srun}:{step}:{h[:16]}"
-        upstream_msg = {**msg, "params": {**params, "arguments": args,
-                                          "_meta": {**meta, "leasegate/idempotency_key": idem_key}}}
+        # Only what policy saw goes upstream: extra params or _meta keys could steer a tool past Cedar.
+        fwd_meta = {k: meta[k] for k in FORWARDED_META if k in meta}
+        upstream_msg = {"jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+                        "params": {"name": tool, "arguments": args,
+                                   "_meta": {**fwd_meta, "leasegate/idempotency_key": idem_key}}}
         t_up = time.perf_counter()
         try:
             resp = self.forwarder.send(self._target(tool), upstream_msg, idem_key)
@@ -282,7 +295,7 @@ class Gateway:
             return refuse(UPSTREAM_UNKNOWN, "malformed upstream response")
 
         # The tool ran, so even a JSON-RPC error from it is the recorded outcome of this step.
-        outcome = {"result": resp["result"]} if "result" in resp else {"error": resp["error"]}
+        outcome = {"result": resp["result"]} if "result" in resp else {"error": _strip_marker(resp["error"])}
         try:
             self.journal.complete(srun, step, attempt, outcome, cost)
         except Exception as e:
@@ -326,6 +339,8 @@ def handler(event, context):
     if not caller:
         return _http(403, {"message": "IAM authorization required"})
     raw = event.get("body") or ""
+    if len(raw) > MAX_REQUEST_BYTES * (4 / 3 if event.get("isBase64Encoded") else 1):
+        return _http(200, rpc_error(None, INVALID_REQUEST, f"request over {MAX_REQUEST_BYTES} bytes"))
     try:
         if event.get("isBase64Encoded"):
             raw = base64.b64decode(raw).decode()

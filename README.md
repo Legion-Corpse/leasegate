@@ -139,7 +139,7 @@ The traces are synthetic, so the comparison between detectors is the claim, not 
 
 ## Testing
 
-**122 tests** (pytest + moto + Hypothesis), run in CI with `cdk synth` and a local chaos pass. None need an AWS account.
+**127 tests** (pytest + moto + Hypothesis), run in CI with `cdk synth` and a local chaos pass. None need an AWS account.
 - **Escrow protocol as a state machine (Hypothesis):** random interleavings of charges, refunds, closes, reclaims and budget changes across tenants and runs. After every step it checks the invariant, that no balance is negative, and that every "budget exhausted" was justified. Re-introducing an old bug makes it fail with a minimal counterexample.
 - **Edge cases from four review passes:** each found bug has its failing-first test. Examples: the bridge losing an HTTP response, unparseable bodies (non-UTF-8, `NaN`, 5,000-digit numbers), stale operator resolves, Cedar value forging, throttling past botocore's retries.
 - Every budget path under 16-thread contention, conflict retries, tenant and agent isolation, closed runs, refunds, the deadline check, the stale-step sweep, the audit writer, and botocore's retry token.
@@ -294,7 +294,8 @@ tests/              pytest + moto; test_edge_cases.py (review findings), test_es
 - **A never-closed run restarted after 30 days** would re-run its expired completed steps. Refusing leases older than the retention period would close that gap.
 - **The loop breaker is per run, and per shape.** An agent that varies a meaningful argument, or starts a fresh run for every call, is bounded only by the tenant's spend cap.
 - **Trust boundaries are the account's.** Agent roles trust the account root, so any principal allowed `sts:AssumeRole` on them can act as an agent. An HTTP API has no resource policy, so other accounts are refused inside the gateway, after costing an invocation. Refusals aren't metered by the spend cap; the 50 req/s stage throttle is shared.
-- **The forward timeout is per socket operation.** A tool that trickles bytes can hold a call past it, up to the Lambda's 20 s limit, after which the step becomes `UNKNOWN`.
+- **No per-agent rate limits.** The 50 req/s stage throttle is shared, so one agent can cause 429s for every tenant. Per-agent quotas need a REST API usage plan.
+- **The HTTPS forward has a total deadline on the body only.** A tool server that trickles its headers can still hold a call until the Lambda's 20 s limit.
 - **The audit trail isn't tamper-evident.** Rows are plain S3 objects (no Object Lock, no hash chain), and policy refusals live only in 7-day logs.
 - **The reclaimer scans the table.** That's fine at portfolio scale; past a few GB, switch to the sparse GSI in [DESIGN.md](docs/DESIGN.md#design-decisions).
 - **Single region.** Multi-region would need per-region budgets or a global allocator.

@@ -16,7 +16,8 @@ FILLER = {"a", "an", "the", "please", "again", "now", "try", "retry", "attempt",
 # What a stuck agent bumps between identical requests: retry counters and timestamps.
 # Times of day go; dates stay (a daily sweep is not a loop). The bare H:MM rule can't follow a digit, dot
 # or colon, so "10.0.0.1:80" and ratios keep their numbers.
-_VARYING = re.compile(r"\b(?:attempt|try|retry|round|iteration|take)\s*(?:no\.?|number|#)?\s*\d+"
+# Each gap has one \s*, so a long run of spaces has one way to match (two adjacent \s* backtrack quadratically).
+_VARYING = re.compile(r"\b(?:attempt|try|retry|round|iteration|take)\s*(?:(?:no\.?|number|#)\s*)?\d+"
                       r"|(?<=\d{4}-\d{2}-\d{2})[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?"
                       r"|(?<![\d.:])\b\d{1,2}:\d{2}(?::\d{2})?\b(?![.:]?\d)")
 

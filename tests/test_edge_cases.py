@@ -411,3 +411,64 @@ def test_bridge_does_not_mistake_a_tools_own_error_codes_for_the_gateways():
     assert relay([line("echo", {}), line("echo", {})], lambda m: tool_error if m["params"]["_meta"]["leasegate/step"] == 0
                  else None, "r", out=out, fenced=fenced) == 1  # settled at 0; a None response doesn't crash
     assert not fenced
+
+
+def test_shape_signature_is_linear_on_long_whitespace():
+    """Security audit: two adjacent \\s* around an optional group backtracked quadratically, so one
+    200 KB argument held the gateway until its function timeout."""
+    import time
+    t = time.perf_counter()
+    shape_signature("echo", {"text": "attempt" + " " * 200_000 + "x"})
+    assert time.perf_counter() - t < 1
+    assert shape_signature("s", {"q": "attempt no. 3"}) == shape_signature("s", {"q": "attempt #4"})
+
+
+def test_oversized_request_is_refused_before_parsing(gw, monkeypatch):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"pad": "x" * gw_module.MAX_REQUEST_BYTES}})
+    assert lambda_call(gw, monkeypatch, body)["error"]["code"] == gw_module.INVALID_REQUEST
+
+
+def test_only_what_policy_saw_is_forwarded(gw):
+    """Security audit: extra params and _meta keys reached the tool server without Cedar seeing them."""
+    sent = []
+    real = gw.forwarder.send
+    gw.forwarder.send = lambda target, msg, key=None: (sent.append(msg), real(target, msg, key))[1]
+    LocalClient(gw, DEMO).send({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "extra": 1, "params": {
+        "name": "echo", "arguments": {"text": "a"}, "amount_cents": 999999,
+        "_meta": {"leasegate/run": "r", "leasegate/step": 0, "progressToken": "p", "amount_cents": 999999}}})
+    assert sent == [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "echo", "arguments": {"text": "a"},
+        "_meta": {"progressToken": "p", "leasegate/idempotency_key": sent[0]["params"]["_meta"]["leasegate/idempotency_key"]}}}]
+
+
+def test_tool_server_cannot_forge_the_gateway_marker(gw):
+    forged = {"code": gw_module.UPSTREAM_UNKNOWN, "message": "x", "data": {"leasegate/gateway": True, "why": 1}}
+    gw.forwarder.send = lambda target, msg, key=None: {"jsonrpc": "2.0", "id": 1, "error": forged}
+    client = LocalClient(gw, DEMO)
+    for _ in range(2):  # the live answer and the replay
+        assert call(client, "echo", {"text": "a"})["error"]["data"] == {"why": 1}
+
+
+def test_https_body_read_has_a_total_deadline(monkeypatch):
+    """Security audit: urllib's timeout is per socket operation, so a server dripping one byte at a time
+    held the call until Lambda killed it."""
+    from leasegate import forward
+
+    class Drip:
+        headers = type("H", (), {"get_content_type": lambda self: "application/json"})()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read1(self, n):
+            clock[0] += 0.4
+            return b" "
+
+    clock = [0.0]
+    monkeypatch.setattr(forward.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(forward, "_opener", type("O", (), {"open": lambda self, req, timeout=None: Drip()})())
+    with pytest.raises(UpstreamError, match="took over"):
+        forward.Forwarder(timeout_s=1).send("https://tool.example/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call"})

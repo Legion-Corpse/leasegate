@@ -6,6 +6,7 @@ and the journal's UNKNOWN state is the place to handle that ambiguity.
 import json
 import os
 import socket
+import time
 import urllib.error
 import urllib.request
 
@@ -97,11 +98,19 @@ class Forwarder:
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         req = urllib.request.Request(url, data=json.dumps(message).encode(), headers=headers, method="POST")
+        # urllib's timeout bounds each socket operation, so a server dripping bytes could hold the call
+        # until Lambda kills it; the deadline bounds the whole body read.
+        # shortcut: header phase still bounded only per operation; move to a client with a total timeout if needed.
+        deadline = time.monotonic() + self.timeout_s
         with _opener.open(req, timeout=self.timeout_s) as r:
             if r.headers.get_content_type() == "text/event-stream":
                 # shortcut: SSE responses not proxied; add a stream reader if a target server needs it.
                 raise UpstreamError("upstream answered with SSE, which LeaseGate does not proxy yet")
-            body = r.read(MAX_RESPONSE_BYTES + 1)
+            body = b""
+            while len(body) <= MAX_RESPONSE_BYTES and (chunk := r.read1(65536)):
+                body += chunk
+                if time.monotonic() > deadline:
+                    raise UpstreamError(f"upstream response took over {self.timeout_s}s")
         if len(body) > MAX_RESPONSE_BYTES:
             raise UpstreamError(f"upstream response over {MAX_RESPONSE_BYTES} bytes")
         return json.loads(body) if body else None

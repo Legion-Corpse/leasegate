@@ -265,7 +265,7 @@ Config is validated at cold start. Every tool must name a known server and have 
 **Accepted risks, recorded under limitations in the README:**
 - The agent roles trust the account root. Any principal in the account that may call `sts:AssumeRole` on them can act as that agent.
 - An HTTP API has no resource policy. Signed callers from other accounts are refused by the gateway, but only after they have cost an API Gateway request and a Lambda invocation.
-- Every refusal still costs a request. Spend caps meter tool calls, not traffic, and the 50 req/s stage throttle is shared by all agents.
+- Every refusal still costs a request. Spend caps meter tool calls, not traffic, and the 50 req/s stage throttle is shared by all agents: one agent, or a flood from another account, can cause 429s for every tenant. There are no per-agent quotas and no reserved concurrency.
 
 ---
 
@@ -372,6 +372,10 @@ Found while building this, through tests, chaos runs and independent design revi
     **Fix:** all four are checked at load or resolve time.
 41. **The client gave up before the Lambda did.** A 15 s client timeout against a 20 s function turned a slow success into a "lost response". **Fix:** 30 s, API Gateway's own limit.
 42. **Duplicate retries left steps that ran marked `UNKNOWN`.** When three copies of a call arrive at once, the losers' claim transactions are still in flight on the step item when the winner writes its outcome. DynamoDB answers that write with `TransactionConflictException`, which botocore doesn't retry. The gateway then marked the step `UNKNOWN`. The tool had run exactly once and the agent had its result, so the chaos check (executions per step) passed, but an operator would have had to resolve about 1 in 9 duplicated steps: 40 across 6 AWS runs. **Fix:** retry the conditional write on that code (it's bound to the attempt id, so retrying is safe), and the chaos scenario now also requires every step to end `COMPLETED` (0 left `UNKNOWN` on AWS after the fix). **Test:** `test_completing_a_step_retries_past_a_duplicates_transaction`.
+43. **A regex that backtracked quadratically.** The loop breaker's counter pattern had two adjacent `\s*` around an optional `no.`/`#`. On a long run of spaces with no digit after it, Python tried every split: 20 KB of whitespace took 11 s, and one 200 KB argument would have held the gateway until its 20 s timeout. That happened before the claim, so nothing was charged and the spend cap never stopped it. **Fix:** one `\s*` per gap (same matches, linear time), and requests over 1 MB are refused before parsing. **Test:** `test_shape_signature_is_linear_on_long_whitespace`.
+44. **Fields that Cedar never saw reached the tool.** The gateway forwarded the agent's whole `params` and `_meta`, and policy and the args hash covered only `arguments`. A tool server that read a business value from `_meta` would let an agent get around a rule like `amount_cents <= 5000`. **Fix:** forward only `name`, `arguments`, `progressToken` and the gateway's idempotency key. **Test:** `test_only_what_policy_saw_is_forwarded`.
+45. **A tool server could forge the gateway's marker.** A tool error carrying `data["leasegate/gateway"]` was journaled as is, so the bridge read a settled step as unresolved on every replay and never closed the run. **Fix:** strip the key from tool errors before journaling. **Test:** `test_tool_server_cannot_forge_the_gateway_marker`.
+46. **The HTTPS forward timeout was per socket operation.** A server sending one byte every few seconds could hold the call to the Lambda limit, leaving the step `IN_FLIGHT`. **Fix:** a total deadline on the body read. The header phase is still bounded per operation only. **Test:** `test_https_body_read_has_a_total_deadline`.
 
 ---
 
@@ -436,3 +440,14 @@ After the first deployment, the whole repo went through independent reviews. Thr
 | Embedding or ML loop detector on the request path | council (both, as a warning) | **Rejected:** a network hop, breaks the single transaction, and a model trained on synthetic traces learns the generator |
 
 **Batch review of the round-3 diff (Gemini).** 10 findings, weighed one by one: 8 bugs fixed (34–41), plus the dead `cost == 0` branch in `_grants` deleted. A second Gemini pass over those fixes found 5 more problems, all accepted. The worst was a regression in the first fix for bug 35, a step hole that a restart would re-run. Gemini proposed reclaiming the step only if nothing had taken the next one; that missed the case where another call came in between, so the call stays pinned instead. The last finding, that the HTTP 401/403/404 classification was unsafe, partly reverted one of round 3's own fixes (bug 39). Bug 42 came from reading the deployed audit trail afterwards, not from any reviewer.
+
+**Security audit.** A unit-review security audit ran over the whole repo: 6 read-only reviewers (no shell, no write), a second check of every finding, a cross-unit pass over 30 open items, and a variant search. It used [THREAT-MODEL.md](../THREAT-MODEL.md). All 6 findings were confirmed and none were refuted:
+
+| Finding | Severity | Verdict |
+|---|---|---|
+| Quadratic regex in the loop breaker | medium | **Fixed** (bug 43) |
+| `params` and `_meta` forwarded past Cedar | medium (holds only if a tool reads them) | **Fixed** (bug 44) |
+| One stage-wide throttle and no per-agent quota; no reserved concurrency | medium | **Deferred**, listed as a limitation: per-agent quotas need a REST API usage plan or another table write per request, and reserved concurrency doesn't fit a new account's 10-execution limit |
+| Other accounts drain the shared throttle before the gateway refuses them | medium | **Deferred** (already an accepted risk): fixing it needs a REST API with a resource policy |
+| Tool server forges the gateway marker | low | **Fixed** (bug 45) |
+| Forward timeout per socket operation | low | **Fixed** for the body (bug 46) |
