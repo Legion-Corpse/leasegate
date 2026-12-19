@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leasegate"
+version = "1.0.0"
+description = "Serverless MCP gateway: policy, spend caps, idempotent replay and loop breaking for AI-agent tool calls"
+requires-python = ">=3.12"
+dependencies = ["boto3>=1.34", "cedarpy>=4.1"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "moto[dynamodb,s3]>=5", "aws-cdk-lib>=2.200", "constructs>=10"]
+
+[project.scripts]
+leasegate = "leasegate.cli:main"
+leasegate-bridge = "leasegate.bridge:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+leasegate = ["config/*.json", "config/policies/*.cedar"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

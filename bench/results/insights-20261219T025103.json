@@ -1,0 +1,26 @@
+{
+  "label": "v4: review fixes + shape breaker, pooled client, 512MB",
+  "start": 1797628714,
+  "end": 1797628839,
+  "overhead": {
+    "calls": "5219",
+    "p50": "18.2205",
+    "p90": "19.9555",
+    "p99": "22.1858",
+    "max": "206.96",
+    "upstream_p50": "10.5412",
+    "upstream_p99": "23.2362"
+  },
+  "duration": {
+    "invocations": "5669",
+    "p50": "30.5261",
+    "p99": "43.8257",
+    "max": "536.3",
+    "peak_mb": "110"
+  },
+  "cold_starts": {
+    "n": "1",
+    "p50": "222.72",
+    "max": "222.72"
+  }
+}

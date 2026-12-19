@@ -1,0 +1,21 @@
+{
+  "agents": {
+    "role/LeaseGateDemoAgent": {"name": "demo-agent", "tenant": "demo"},
+    "role/LeaseGateBenchAgent": {"name": "bench-agent", "tenant": "bench"}
+  },
+  "servers": {
+    "mock": "lambda:$MOCK_FUNCTION_NAME"
+  },
+  "tools": {
+    "echo": {"server": "mock", "cost_micros": 100},
+    "add": {"server": "mock", "cost_micros": 100},
+    "search": {"server": "mock", "cost_micros": 2000},
+    "charge_card": {"server": "mock", "cost_micros": 5000},
+    "slow_echo": {"server": "mock", "cost_micros": 100},
+    "fail": {"server": "mock", "cost_micros": 100}
+  },
+  "default_server": "mock",
+  "forward_timeout_s": 3,
+  "breaker": {"max_repeats": 5, "window_s": 60},
+  "lease": {"chunk_micros": 100000, "ttl_s": 900}
+}

@@ -1,0 +1,20 @@
+{
+  "mode": "local-moto",
+  "runs_per_scenario": 30,
+  "passed": true,
+  "scenarios": {
+    "budget_race": {
+      "passed": true,
+      "seconds": 41.66,
+      "calls": 300,
+      "refused_budget": 197,
+      "invariant": {
+        "cap": 500000,
+        "available": 294000,
+        "lease_remaining": 0,
+        "spent": 206000,
+        "holds": true
+      }
+    }
+  }
+}

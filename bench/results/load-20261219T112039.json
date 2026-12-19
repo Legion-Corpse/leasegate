@@ -1,0 +1,14 @@
+{
+  "workers": 2,
+  "seconds": 120.1,
+  "ok": 3246,
+  "errors": {},
+  "throughput_rps": 27.0,
+  "client_ms": {
+    "p50": 73.2,
+    "p90": 79.0,
+    "p99": 87.8,
+    "max": 223.3,
+    "mean": 74.0
+  }
+}

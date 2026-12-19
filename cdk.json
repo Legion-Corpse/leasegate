@@ -1,0 +1,7 @@
+{
+  "app": "python infra/app.py",
+  "watch": {"include": ["src/**", "infra/**"]},
+  "context": {
+    "@aws-cdk/aws-iam:minimizePolicies": true
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "mode": "local-moto",
+  "runs_per_scenario": 30,
+  "passed": true,
+  "scenarios": {
+    "duplicate_retries": {
+      "passed": true,
+      "seconds": 23.34,
+      "steps": 90,
+      "executions": 90,
+      "steps_run_more_than_once": 0
+    },
+    "kill_midrun": {
+      "passed": true,
+      "seconds": 36.86,
+      "runs": 30,
+      "duplicate_side_effects": 0,
+      "replay_mismatches": 0
+    },
+    "upstream_timeout": {
+      "passed": true,
+      "seconds": 18.52,
+      "calls": 30,
+      "timed_out_and_held": 2,
+      "unexpected": 0
+    },
+    "args_mismatch": {
+      "passed": true,
+      "seconds": 23.3,
+      "runs": 30,
+      "refused": 30
+    },
+    "runaway_loops": {
+      "passed": true,
+      "seconds": 61.98,
+      "agents": 30,
+      "contained": 30,
+      "stopped_at_call": {
+        "6": 28,
+        "7": 2
+      }
+    },
+    "release_race": {
+      "passed": true,
+      "seconds": 82.2,
+      "runs": 30,
+      "invariant": {
+        "cap": 50000000,
+        "available": 48326100,
+        "lease_remaining": 0,
+        "spent": 1673900,
+        "holds": true
+      }
+    },
+    "budget_race": {
+      "passed": true,
+      "seconds": 152.7,
+      "calls": 300,
+      "refused_budget": 0,
+      "invariant": {
+        "cap": 50000000,
+        "available": 47726100,
+        "lease_remaining": 0,
+        "spent": 2273900,
+        "holds": true
+      }
+    }
+  }
+}

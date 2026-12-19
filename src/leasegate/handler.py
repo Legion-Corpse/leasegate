@@ -1,0 +1,316 @@
+"""Gateway Lambda: API Gateway HTTP API (payload v2, IAM auth) -> checks -> upstream MCP server."""
+import base64
+import json
+import logging
+import os
+import time
+import uuid
+from pathlib import Path
+
+import boto3
+from botocore.config import Config
+
+from .breaker import Breaker, LoopDetected
+from .budget import Budget, BudgetExhausted, Contention, PreconditionFailed
+from .forward import Forwarder, UpstreamError, UpstreamNotExecuted
+from .journal import Journal, StepConflict
+from .policy import Policy
+from .similarity import exact_signature, shape_signature
+
+log = logging.getLogger()
+log.setLevel(logging.INFO)
+
+CONFIG_DIR = Path(__file__).parent / "config"
+
+POLICY_DENIED = -32001
+BUDGET_EXHAUSTED = -32002
+STEP_CONFLICT = -32003
+UPSTREAM_UNKNOWN = -32004
+LOOP_DETECTED = -32005
+RETRYABLE = -32006  # nothing ran and nothing was charged; safe to retry the same step
+METHOD_NOT_ALLOWED = -32601
+INVALID_PARAMS = -32602
+INVALID_REQUEST = -32600
+INTERNAL_ERROR = -32603
+
+MAX_RUN_LEN = 256        # keeps keys far below DynamoDB's 2 KB partition-key limit
+MAX_STEP = 999_999       # STEP#%06d sorts correctly up to here
+
+# Everything else (resources/*, prompts/*, sampling/*, ...) is refused: it would bypass policy and budget.
+PASSTHROUGH = {"initialize", "ping", "tools/list"}
+NOTIFICATIONS = {"notifications/initialized", "notifications/cancelled"}
+
+
+def load_config(config_dir=CONFIG_DIR):
+    cfg = json.loads((config_dir / "gateway.json").read_text())
+    for a in cfg["agents"].values():
+        # Keys are RUN#<tenant>/<run>: a "/" in a tenant would let two tenants' keys collide.
+        if "/" in a["tenant"]:
+            raise ValueError(f"tenant {a['tenant']!r} must not contain '/'")
+    policies = "\n".join(p.read_text() for p in sorted((config_dir / "policies").glob("*.cedar")))
+    return cfg, policies
+
+
+def agent_key(caller_arn, expected_account=None):
+    """IAM caller ARN -> config key: assumed roles map to role/<name>, everything else to its resource part.
+    Returns None for a caller from another account."""
+    parts = caller_arn.split(":", 5)
+    if len(parts) != 6:
+        return None
+    if expected_account and parts[4] != expected_account:
+        return None
+    resource = parts[5]
+    if resource.startswith("assumed-role/"):
+        return "role/" + resource.split("/")[1]
+    return resource
+
+
+def scoped_run(tenant, run):
+    """Run ids are chosen by agents, so every key is scoped by tenant: one tenant can't touch another's run."""
+    return f"{tenant}/{run}"
+
+
+def rpc_error(msg_id, code, message, data=None):
+    err = {"code": code, "message": message, **({"data": data} if data else {})}
+    return {"jsonrpc": "2.0", "id": msg_id, "error": err}
+
+
+class Gateway:
+    def __init__(self, ddb, table, cfg, policies, forwarder, expected_account=None):
+        self.cfg = cfg
+        self.expected_account = expected_account
+        self.policy = Policy(policies)
+        self.journal = Journal(ddb, table)
+        lease = cfg.get("lease", {})
+        self.budget = Budget(ddb, table, chunk=lease.get("chunk_micros", 100_000), lease_ttl=lease.get("ttl_s", 900))
+        br = cfg.get("breaker", {})
+        self.breaker = Breaker(table, max_repeats=br.get("max_repeats", 5), window_s=br.get("window_s", 60))
+        self.forwarder = forwarder
+        # Time the rest of a call needs after the claim: forward (connect + read) plus the journal write.
+        self.min_remaining_ms = (cfg.get("forward_timeout_s", 3) + 2 + 2) * 1000
+
+    def _target(self, tool=None):
+        server = self.cfg["tools"][tool]["server"] if tool else self.cfg["default_server"]
+        return self.cfg["servers"][server]
+
+    def handle(self, caller_arn, msg, remaining_ms=None):
+        """One JSON-RPC message in, one JSON-RPC response (or None for a notification) out.
+        remaining_ms: the Lambda context's get_remaining_time_in_millis, if running in Lambda."""
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+            return rpc_error(msg.get("id") if isinstance(msg, dict) else None, INVALID_REQUEST, "not a JSON-RPC 2.0 request")
+        msg_id = msg.get("id")
+        agent_cfg = self.cfg["agents"].get(agent_key(caller_arn, self.expected_account))
+        if agent_cfg is None:
+            return rpc_error(msg_id, POLICY_DENIED, "unknown agent")
+        agent, tenant = agent_cfg["name"], agent_cfg["tenant"]
+
+        method = msg["method"]
+        if method == "tools/call":
+            return self._tools_call(msg_id, msg, agent, tenant, remaining_ms)
+        if method == "leasegate/closeRun":
+            params = msg.get("params")
+            run = params.get("run") if isinstance(params, dict) else None
+            if not isinstance(run, str) or not run or len(run) > MAX_RUN_LEN:
+                return rpc_error(msg_id, INVALID_PARAMS, f"params.run required (1-{MAX_RUN_LEN} chars)")
+            try:
+                released = self.budget.release(scoped_run(tenant, run), tenant=tenant, agent=agent, close=True)
+            except Contention:
+                return rpc_error(msg_id, RETRYABLE, "contention on the lease; retry closeRun")
+            except PermissionError:
+                return rpc_error(msg_id, POLICY_DENIED, "run belongs to another agent")
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"released_micros": released}}
+        if method in NOTIFICATIONS and "id" not in msg:
+            return self.forwarder.send(self._target(), msg)
+        if method not in PASSTHROUGH:
+            return rpc_error(msg_id, METHOD_NOT_ALLOWED, f"method {method!r} is not allowed through LeaseGate")
+        resp = self.forwarder.send(self._target(), msg)
+        result = resp.get("result") if isinstance(resp, dict) else None
+        if method == "tools/list" and isinstance(result, dict) and isinstance(result.get("tools"), list):
+            # Only advertise tools the gateway knows how to price. Policy still decides per call.
+            result["tools"] = [t for t in result["tools"] if isinstance(t, dict) and t.get("name") in self.cfg["tools"]]
+        return resp
+
+    def _claim(self, run, step, h, shape, agent, tenant, tool, cost):
+        """Claim, loop-check and pay for a step in one transaction. Returns (attempt id, window item, None)
+        if we own the step, or (None, None, stored outcome) for a replay.
+        Raises StepConflict, LoopDetected, BudgetExhausted, Contention, PermissionError."""
+        attempt = uuid.uuid4().hex
+        put = self.journal.claim_put(run, step, h, agent, tenant, tool, attempt, cost)
+        window = self.breaker.window_update(run, shape)
+        for _ in range(3):
+            try:
+                self.budget.charge(tenant, run, cost, pre=[put, window], agent=agent)
+                return attempt, window, None
+            except PreconditionFailed as e:
+                if e.index != 0:
+                    raise self.breaker.tripped() from e
+            item = self.journal.get(run, step)
+            if item is None:
+                continue  # the claim was refunded between our write and our read; try again
+            if item.get("agent", {}).get("S") != agent:
+                raise PermissionError("step belongs to another agent")
+            return None, None, self.journal.outcome_of(item, h)
+        raise Contention(f"step {step} kept appearing and disappearing")
+
+    def _mark_unknown(self, run, step, attempt, error, cost):
+        try:
+            self.journal.mark_unknown(run, step, attempt, error, cost)
+        except Exception:
+            # Already finished by this attempt (SDK retry), or reset by an operator. Either way the step
+            # is not IN_FLIGHT-and-ours any more; retries are still blocked or handled by the new attempt.
+            log.exception("mark_unknown did not apply")
+
+    def _tools_call(self, msg_id, msg, agent, tenant, remaining_ms=None):
+        t0 = time.perf_counter()
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return rpc_error(msg_id, INVALID_PARAMS, "params must be an object")
+        tool, args, meta = params.get("name"), params.get("arguments"), params.get("_meta")
+        args = {} if args is None else args
+        meta = {} if meta is None else meta
+        if not isinstance(tool, str) or not isinstance(args, dict) or not isinstance(meta, dict):
+            return rpc_error(msg_id, INVALID_PARAMS, "params.name, params.arguments and params._meta must be well-formed")
+        run, step = meta.get("leasegate/run"), meta.get("leasegate/step")
+        if (not isinstance(run, str) or not 0 < len(run) <= MAX_RUN_LEN
+                or not isinstance(step, int) or isinstance(step, bool) or not 0 <= step <= MAX_STEP):
+            return rpc_error(msg_id, INVALID_PARAMS, f"params._meta needs leasegate/run (string, 1-{MAX_RUN_LEN} chars) "
+                                                     f"and leasegate/step (int, 0-{MAX_STEP})")
+        ctx = {"run": run, "step": step, "agent": agent, "tenant": tenant, "tool": tool}
+
+        def refuse(code, message, data=None, **why):
+            # One line per decision, so "why was this refused?" is a Logs Insights query.
+            log.info(json.dumps({"event": "refuse", "code": code, **ctx, **why}))
+            return rpc_error(msg_id, code, message, data)
+
+        tool_cfg = self.cfg["tools"].get(tool)
+        if tool_cfg is None:
+            return refuse(POLICY_DENIED, f"tool {tool!r} is not registered")
+        cost = tool_cfg["cost_micros"]
+        allowed, errors = self.policy.authorize(agent, tool, {"cost_micros": cost, "tenant": tenant, "args": args})
+        if not allowed:
+            return refuse(POLICY_DENIED, "denied by policy", errors=errors[:3])
+
+        # Replay matches the exact call; the loop breaker counts calls of the same shape, so an agent that
+        # rephrases or bumps a counter in the same request is still one loop (bench/loops/eval.py).
+        srun, h = scoped_run(tenant, run), exact_signature(tool, args)
+        try:
+            attempt, window, replay = self._claim(srun, step, h, shape_signature(tool, args), agent, tenant, tool, cost)
+        except StepConflict as e:
+            return refuse(STEP_CONFLICT, f"step {step} is {e.reason}", {"reason": e.reason})
+        except LoopDetected as e:
+            return refuse(LOOP_DETECTED, str(e))
+        except BudgetExhausted:
+            return refuse(BUDGET_EXHAUSTED, "tenant budget exhausted")
+        except Contention:
+            return refuse(RETRYABLE, "contention on the tenant budget; retry the same step")
+        except PermissionError:
+            return refuse(POLICY_DENIED, "run is closed or belongs to another agent")
+        if replay is not None:
+            if isinstance(replay.get("result"), dict):
+                result = replay["result"]
+                prior = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+                replay = {"result": {**result, "_meta": {**prior, "leasegate/replayed": True}}}
+            log.info(json.dumps({"event": "replay", **ctx}))
+            return {"jsonrpc": "2.0", "id": msg_id, **replay}
+
+        # From here we own a claimed, paid step. Anything that stops before the tool runs must refund it.
+        undo = [self.journal.claim_delete(srun, step, attempt), Breaker.window_undo(window)]
+
+        def refund():
+            """True if the step was unclaimed and the cost returned."""
+            try:
+                if self.budget.refund(srun, cost, undo):
+                    return True
+            except Exception:
+                log.exception("refund raised")
+            # Left IN_FLIGHT and charged: retries get -32003 until `leasegate resolve`. Safe, never double-runs.
+            log.error(json.dumps({"event": "refund_failed", "run": srun, "step": step}))
+            return False
+
+        stuck = rpc_error(msg_id, STEP_CONFLICT, f"step {step} is IN_FLIGHT (refund failed; needs resolve)",
+                          {"reason": "IN_FLIGHT"})
+
+        # If Lambda would time out mid-call, the step would sit IN_FLIGHT with nobody to finish it.
+        if remaining_ms is not None and remaining_ms() < self.min_remaining_ms:
+            if not refund():
+                return stuck
+            return refuse(RETRYABLE, "not enough time left in this invocation; retry the same step")
+
+        idem_key = f"{srun}:{step}:{h[:16]}"
+        upstream_msg = {**msg, "params": {**params, "arguments": args,
+                                          "_meta": {**meta, "leasegate/idempotency_key": idem_key}}}
+        t_up = time.perf_counter()
+        try:
+            resp = self.forwarder.send(self._target(tool), upstream_msg, idem_key)
+        except UpstreamNotExecuted as e:
+            if not refund():
+                return stuck
+            return refuse(RETRYABLE, f"upstream did not run the call ({e}); retry the same step")
+        except UpstreamError as e:
+            self._mark_unknown(srun, step, attempt, e, cost)
+            return refuse(UPSTREAM_UNKNOWN, "upstream outcome unknown; step needs reconciliation", error=str(e)[:200])
+        upstream_ms = (time.perf_counter() - t_up) * 1000
+        if not isinstance(resp, dict) or ("result" not in resp and "error" not in resp):
+            self._mark_unknown(srun, step, attempt, f"malformed upstream response: {str(resp)[:200]}", cost)
+            return refuse(UPSTREAM_UNKNOWN, "malformed upstream response")
+
+        # The tool ran, so even a JSON-RPC error from it is the recorded outcome of this step.
+        outcome = {"result": resp["result"]} if "result" in resp else {"error": resp["error"]}
+        try:
+            self.journal.complete(srun, step, attempt, outcome, cost)
+        except Exception as e:
+            # The agent still gets the result; the step can't be replayed, so block blind retries instead.
+            log.warning(json.dumps({"event": "complete_failed", "run": srun, "step": step, "error": str(e)[:200]}))
+            self._mark_unknown(srun, step, attempt, f"journal write failed after tool ran: {e}", cost)
+        # Benchmarks read gateway overhead (total minus upstream) from this line via Logs Insights.
+        log.info(json.dumps({"event": "call", **ctx, "cost_micros": cost, "upstream_ms": round(upstream_ms, 2),
+                             "overhead_ms": round((time.perf_counter() - t0) * 1000 - upstream_ms, 2)}))
+        return {"jsonrpc": "2.0", "id": msg_id, **outcome}
+
+
+_gateway = None
+
+
+def _get_gateway():
+    global _gateway
+    if _gateway is None:
+        cfg, policies = load_config()
+        # Short timeouts: the function times out at 10 s, boto3's default read timeout is 60 s.
+        ddb = boto3.client("dynamodb", config=Config(connect_timeout=1, read_timeout=2,
+                                                      retries={"mode": "standard", "max_attempts": 3}))
+        _gateway = Gateway(ddb, os.environ["TABLE_NAME"], cfg, policies,
+                           Forwarder(timeout_s=cfg.get("forward_timeout_s", 3)),
+                           expected_account=os.environ.get("EXPECTED_ACCOUNT_ID"))
+    return _gateway
+
+
+def _http(status, body=None):
+    return {"statusCode": status, "headers": {"Content-Type": "application/json"},
+            "body": json.dumps(body) if body is not None else ""}
+
+
+def handler(event, context):
+    caller = event.get("requestContext", {}).get("authorizer", {}).get("iam", {}).get("userArn")
+    if not caller:
+        return _http(403, {"message": "IAM authorization required"})
+    raw = event.get("body") or ""
+    if event.get("isBase64Encoded"):
+        raw = base64.b64decode(raw).decode()
+    try:
+        msg = json.loads(raw)
+    except (json.JSONDecodeError, RecursionError, UnicodeDecodeError):
+        return _http(200, rpc_error(None, -32700, "parse error"))
+    if isinstance(msg, list):
+        return _http(200, rpc_error(None, INVALID_REQUEST, "batch requests are not supported"))
+    msg_id = msg.get("id") if isinstance(msg, dict) else None
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    try:
+        resp = _get_gateway().handle(caller, msg, remaining)
+    except UpstreamError as e:
+        # Only reachable for pass-through methods; tools/call handles its own upstream errors.
+        return _http(200, rpc_error(msg_id, UPSTREAM_UNKNOWN, str(e)))
+    except Exception:
+        # A 500 looks like a transport failure, which clients retry blindly. Say what happened instead.
+        log.exception("unhandled error")
+        return _http(200, rpc_error(msg_id, INTERNAL_ERROR, "internal error"))
+    return _http(202) if resp is None else _http(200, resp)

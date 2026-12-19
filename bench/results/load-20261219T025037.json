@@ -1,0 +1,17 @@
+{
+  "workers": 4,
+  "seconds": 120.1,
+  "ok": 5219,
+  "errors": {
+    "-32006": 446,
+    "RuntimeError": 3180
+  },
+  "throughput_rps": 43.4,
+  "client_ms": {
+    "p50": 67.0,
+    "p90": 72.4,
+    "p99": 81.4,
+    "max": 577.6,
+    "mean": 68.0
+  }
+}

@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.egg-info/
+build/
+cdk.out/
+.pytest_cache/
+bench/results/scratch-*.json
+cdk-outputs.json
+.env
+.env.*
+cdk.context.json
