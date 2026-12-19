@@ -1,0 +1,20 @@
+{
+  "mode": "aws",
+  "runs_per_scenario": 20,
+  "passed": true,
+  "scenarios": {
+    "budget_race": {
+      "passed": true,
+      "seconds": 9.17,
+      "calls": 200,
+      "refused_budget": 50,
+      "invariant": {
+        "cap": 16648700,
+        "available": 0,
+        "lease_remaining": 0,
+        "spent": 16648700,
+        "holds": true
+      }
+    }
+  }
+}

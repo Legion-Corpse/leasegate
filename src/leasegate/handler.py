@@ -28,6 +28,7 @@ STEP_CONFLICT = -32003
 UPSTREAM_UNKNOWN = -32004
 LOOP_DETECTED = -32005
 RETRYABLE = -32006  # nothing ran and nothing was charged; safe to retry the same step
+UPSTREAM_REFUSED = -32008  # nothing ran and nothing was charged; the tool refused it, so don't retry
 METHOD_NOT_ALLOWED = -32601
 INVALID_PARAMS = -32602
 INVALID_REQUEST = -32600
@@ -35,6 +36,10 @@ INTERNAL_ERROR = -32603
 
 MAX_RUN_LEN = 256        # keeps keys far below DynamoDB's 2 KB partition-key limit
 MAX_STEP = 999_999       # STEP#%06d sorts correctly up to here
+FORWARD_CONNECT_S = 2    # forward.py connect timeout
+DDB_CONNECT_S, DDB_READ_S, DDB_ATTEMPTS = 1, 2, 3
+JOURNAL_WRITE_S = DDB_ATTEMPTS * (DDB_CONNECT_S + DDB_READ_S) + 1  # all SDK attempts plus backoff (and conflict retries)
+FUNCTION_TIMEOUT_S = 20  # infra/stack.py sets the gateway Lambda's timeout from this
 
 # Everything else (resources/*, prompts/*, sampling/*, ...) is refused: it would bypass policy and budget.
 PASSTHROUGH = {"initialize", "ping", "tools/list"}
@@ -47,6 +52,22 @@ def load_config(config_dir=CONFIG_DIR):
         # Keys are RUN#<tenant>/<run>: a "/" in a tenant would let two tenants' keys collide.
         if "/" in a["tenant"]:
             raise ValueError(f"tenant {a['tenant']!r} must not contain '/'")
+    # Fail at cold start, not after a call was claimed and charged.
+    for name, t in cfg["tools"].items():
+        if t.get("server") not in cfg["servers"]:
+            raise ValueError(f"tool {name!r} names unknown server {t.get('server')!r}")
+        if not isinstance(t.get("cost_micros"), int) or isinstance(t["cost_micros"], bool) or t["cost_micros"] < 0:
+            raise ValueError(f"tool {name!r} needs a non-negative integer cost_micros")
+        if "max_repeats" in t and not (isinstance(t["max_repeats"], int) and not isinstance(t["max_repeats"], bool)
+                                       and t["max_repeats"] >= 1):
+            raise ValueError(f"tool {name!r}: max_repeats must be a positive integer")
+    if cfg.get("default_server") not in cfg["servers"]:
+        raise ValueError("default_server must name a server")
+    # Otherwise the deadline check refunds every call: there would never be enough time left to forward.
+    ft = cfg.get("forward_timeout_s")
+    if (not isinstance(ft, (int, float)) or isinstance(ft, bool) or ft <= 0
+            or FORWARD_CONNECT_S + ft + JOURNAL_WRITE_S >= FUNCTION_TIMEOUT_S):
+        raise ValueError(f"forward_timeout_s leaves no time to forward within the {FUNCTION_TIMEOUT_S} s function timeout")
     policies = "\n".join(p.read_text() for p in sorted((config_dir / "policies").glob("*.cedar")))
     return cfg, policies
 
@@ -71,7 +92,8 @@ def scoped_run(tenant, run):
 
 
 def rpc_error(msg_id, code, message, data=None):
-    err = {"code": code, "message": message, **({"data": data} if data else {})}
+    # The marker tells the bridge this error is the gateway's own, not a tool's recorded outcome.
+    err = {"code": code, "message": message, "data": {**(data or {}), "leasegate/gateway": True}}
     return {"jsonrpc": "2.0", "id": msg_id, "error": err}
 
 
@@ -81,13 +103,13 @@ class Gateway:
         self.expected_account = expected_account
         self.policy = Policy(policies)
         self.journal = Journal(ddb, table)
-        lease = cfg.get("lease", {})
-        self.budget = Budget(ddb, table, chunk=lease.get("chunk_micros", 100_000), lease_ttl=lease.get("ttl_s", 900))
-        br = cfg.get("breaker", {})
-        self.breaker = Breaker(table, max_repeats=br.get("max_repeats", 5), window_s=br.get("window_s", 60))
+        # gateway.json is the one place these live.
+        self.budget = Budget(ddb, table, chunk=cfg["lease"]["chunk_micros"], lease_ttl=cfg["lease"]["ttl_s"])
+        self.breaker = Breaker(table, max_repeats=cfg["breaker"]["max_repeats"], window_s=cfg["breaker"]["window_s"])
         self.forwarder = forwarder
-        # Time the rest of a call needs after the claim: forward (connect + read) plus the journal write.
-        self.min_remaining_ms = (cfg.get("forward_timeout_s", 3) + 2 + 2) * 1000
+        # Worst-case time the rest of a call needs after the claim: forward (connect + read) plus the journal
+        # write with all its SDK attempts. With less left, refund instead of risking dying mid-call.
+        self.min_remaining_ms = int((FORWARD_CONNECT_S + cfg["forward_timeout_s"] + JOURNAL_WRITE_S) * 1000)
 
     def _target(self, tool=None):
         server = self.cfg["tools"][tool]["server"] if tool else self.cfg["default_server"]
@@ -101,6 +123,7 @@ class Gateway:
         msg_id = msg.get("id")
         agent_cfg = self.cfg["agents"].get(agent_key(caller_arn, self.expected_account))
         if agent_cfg is None:
+            log.info(json.dumps({"event": "refuse", "code": POLICY_DENIED, "reason": "unknown agent", "caller": caller_arn}))
             return rpc_error(msg_id, POLICY_DENIED, "unknown agent")
         agent, tenant = agent_cfg["name"], agent_cfg["tenant"]
 
@@ -135,15 +158,16 @@ class Gateway:
         if we own the step, or (None, None, stored outcome) for a replay.
         Raises StepConflict, LoopDetected, BudgetExhausted, Contention, PermissionError."""
         attempt = uuid.uuid4().hex
-        put = self.journal.claim_put(run, step, h, agent, tenant, tool, attempt, cost)
-        window = self.breaker.window_update(run, shape)
+        limit = self.cfg["tools"][tool].get("max_repeats")  # e.g. a polling tool may repeat more
+        window = self.breaker.window_update(run, shape, limit)
+        put = self.journal.claim_put(run, step, h, agent, tenant, tool, attempt, cost, window["Update"]["Key"]["sk"]["S"])
         for _ in range(3):
             try:
                 self.budget.charge(tenant, run, cost, pre=[put, window], agent=agent)
                 return attempt, window, None
             except PreconditionFailed as e:
                 if e.index != 0:
-                    raise self.breaker.tripped() from e
+                    raise self.breaker.tripped(limit) from e
             item = self.journal.get(run, step)
             if item is None:
                 continue  # the claim was refunded between our write and our read; try again
@@ -245,6 +269,9 @@ class Gateway:
         except UpstreamNotExecuted as e:
             if not refund():
                 return stuck
+            if not e.retryable:
+                return refuse(UPSTREAM_REFUSED, "the tool server refused the call; nothing ran, nothing charged",
+                              error=str(e)[:200])
             return refuse(RETRYABLE, "upstream did not run the call; retry the same step", error=str(e)[:200])
         except UpstreamError as e:
             self._mark_unknown(srun, step, attempt, e, cost)
@@ -275,13 +302,18 @@ def _get_gateway():
     global _gateway
     if _gateway is None:
         cfg, policies = load_config()
-        # Short timeouts: the function times out at 10 s, boto3's default read timeout is 60 s.
-        ddb = boto3.client("dynamodb", config=Config(connect_timeout=1, read_timeout=2,
-                                                      retries={"mode": "standard", "max_attempts": 3}))
+        # Short timeouts: the function times out at 20 s, boto3's default read timeout is 60 s (see min_remaining_ms).
+        ddb = boto3.client("dynamodb", config=Config(connect_timeout=DDB_CONNECT_S, read_timeout=DDB_READ_S,
+                                                      retries={"mode": "standard", "max_attempts": DDB_ATTEMPTS}))
         _gateway = Gateway(ddb, os.environ["TABLE_NAME"], cfg, policies,
-                           Forwarder(timeout_s=cfg.get("forward_timeout_s", 3)),
-                           expected_account=os.environ.get("EXPECTED_ACCOUNT_ID"))
+                           Forwarder(timeout_s=cfg["forward_timeout_s"]),
+                           # Required: HTTP APIs have no resource policy, so this is what keeps other accounts out.
+                           expected_account=os.environ["EXPECTED_ACCOUNT_ID"])
     return _gateway
+
+
+def _reject_constant(name):
+    raise ValueError(f"{name} is not valid JSON")
 
 
 def _http(status, body=None):
@@ -294,11 +326,11 @@ def handler(event, context):
     if not caller:
         return _http(403, {"message": "IAM authorization required"})
     raw = event.get("body") or ""
-    if event.get("isBase64Encoded"):
-        raw = base64.b64decode(raw).decode()
     try:
-        msg = json.loads(raw)
-    except (json.JSONDecodeError, RecursionError, UnicodeDecodeError):
+        if event.get("isBase64Encoded"):
+            raw = base64.b64decode(raw).decode()
+        msg = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):  # bad JSON, NaN/Infinity, huge ints, bad base64 or UTF-8
         return _http(200, rpc_error(None, -32700, "parse error"))
     if isinstance(msg, list):
         return _http(200, rpc_error(None, INVALID_REQUEST, "batch requests are not supported"))

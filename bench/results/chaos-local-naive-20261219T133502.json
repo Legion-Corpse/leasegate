@@ -1,0 +1,17 @@
+{
+  "mode": "local-naive",
+  "runs_per_scenario": 30,
+  "passed": false,
+  "scenarios": {
+    "budget_race": {
+      "passed": false,
+      "seconds": 4.58,
+      "calls": 300,
+      "refused_budget": 36,
+      "cap": 500000,
+      "available": -28000,
+      "spent": 528000,
+      "over_cap_micros": 28000
+    }
+  }
+}

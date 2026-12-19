@@ -9,11 +9,11 @@ import boto3
 from botocore.exceptions import ClientError
 
 from leasegate.budget import Budget
+from leasegate.journal import STALE_AFTER_S
 
 log = logging.getLogger()
 
 
-STALE_AFTER_S = 120  # well past the gateway's 10 s Lambda timeout
 
 
 def _mark_stale(ddb, table, item):

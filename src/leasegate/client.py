@@ -24,12 +24,14 @@ def session_for(role_arn=None, region=None):
                 "token": c["SessionToken"], "expiry_time": c["Expiration"].isoformat()}
 
     core = get_session()
+    # shortcut: sets botocore's private _credentials (stable for years, but private); swap for a credential
+    # provider if a botocore release breaks it.
     core._credentials = RefreshableCredentials.create_from_metadata(fetch(), fetch, "assume-role")
     return boto3.Session(botocore_session=core, region_name=region)
 
 
 class SignedClient:
-    def __init__(self, url, session=None, timeout_s=15):
+    def __init__(self, url, session=None, timeout_s=30):  # API Gateway's integration limit; above the Lambda's 20 s
         m = re.match(r"https://[^.]+\.execute-api\.([a-z0-9-]+)\.amazonaws\.com", url)
         if not m:
             raise ValueError(f"not an API Gateway URL: {url}")

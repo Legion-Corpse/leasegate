@@ -20,10 +20,10 @@ def claim(jb, step=0, h="h", attempt="a1"):
     b.charge("t", "r", 10, pre=[j.claim_put("r", step, h, "agent", "t", "echo", attempt, 10)])
 
 
-def forget(jb, step):
+def forget(jb, step, attempt="a1"):
     """Operator: the call did not run (refund + delete)."""
     j, b = jb
-    assert b.refund("r", 10, [j.resolve_delete("r", step)])
+    assert b.refund("r", 10, [j.resolve_delete("r", step, attempt)])
 
 
 # --- journal ---
@@ -68,9 +68,9 @@ def test_completed_step_cannot_be_resolved_or_finished_twice(jb):
     claim(jb)
     j.complete("r", 0, "a1", {"result": {}}, 10)
     assert "ttl" in j.get("r", 0)
-    assert not b.refund("r", 10, [j.resolve_delete("r", 0)])
+    assert not b.refund("r", 10, [j.resolve_delete("r", 0, "a1")])
     with pytest.raises(Exception):
-        j.resolve_ran("r", 0)
+        j.resolve_ran("r", 0, "a1")
     with pytest.raises(Exception):
         j.mark_unknown("r", 0, "a1", "late timeout", 10)
 
@@ -78,7 +78,7 @@ def test_completed_step_cannot_be_resolved_or_finished_twice(jb):
 def test_stale_attempt_cannot_finish_a_reclaimed_step(jb):
     j, _ = jb
     claim(jb, attempt="old")
-    forget(jb, 0)                        # operator resolved it while the old attempt was still running
+    forget(jb, 0, "old")                 # operator resolved it while the old attempt was still running
     claim(jb, attempt="new")
     with pytest.raises(Exception):
         j.complete("r", 0, "old", {"result": {"stale": True}}, 10)
@@ -109,7 +109,7 @@ def test_resolve_ran_completes_an_unknown_step(jb):
     j, _ = jb
     claim(jb)
     j.mark_unknown("r", 0, "a1", "timeout", 10)
-    j.resolve_ran("r", 0, {"result": {"from": "operator"}})
+    j.resolve_ran("r", 0, "a1", {"result": {"from": "operator"}})
     assert Journal.outcome_of(j.get("r", 0), "h") == {"result": {"from": "operator"}}
 
 

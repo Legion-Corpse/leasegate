@@ -26,6 +26,7 @@ from botocore.exceptions import ClientError
 CHUNK_MICROS = 100_000  # $0.10 per lease draw
 LEASE_TTL_S = 900
 CONFLICT_RETRIES = 6
+EMPTY_LEASE_TTL_S = 30 * 86400  # same as completed steps' retention
 
 
 class BudgetExhausted(Exception):
@@ -97,11 +98,17 @@ class Budget:
     def adjust(self, tenant, delta_micros):
         """Raise or lower a tenant's cap. `cap` and `available` move together, so the invariant holds;
         lowering is refused if it would take `available` below zero (money already leased stays leased)."""
-        cond = "attribute_exists(pk)" + (" AND available >= :neg" if delta_micros < 0 else "")
-        values = {":d": _n(delta_micros), **({":neg": _n(-delta_micros)} if delta_micros < 0 else {})}
+        item = self.ddb.get_item(TableName=self.table, Key=self._budget_key(tenant), ConsistentRead=True).get("Item")
+        if not item:
+            raise KeyError(f"no budget for tenant {tenant}")
+        old = int(item["cap"]["N"])
+        # Conditioned on the cap just read, so an SDK retry after a lost response can't apply the change twice.
+        cond = "cap = :old" + (" AND available >= :neg" if delta_micros < 0 else "")
+        values = {":d": _n(delta_micros), ":old": _n(old), **({":neg": _n(-delta_micros)} if delta_micros < 0 else {})}
         self.ddb.update_item(TableName=self.table, Key=self._budget_key(tenant),
                              UpdateExpression="SET cap = cap + :d, available = available + :d",
                              ConditionExpression=cond, ExpressionAttributeValues=values)
+        return old + delta_micros
 
     def _transact(self, items):
         """Run a transaction. Returns None on success, else the per-item cancellation codes."""
@@ -113,22 +120,29 @@ class Budget:
                 return _reasons(e)
             if _code(e) == "TransactionConflictException":
                 return ["TransactionConflict"] * len(items)
+            if _code(e) in ("ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded"):
+                return ["ThrottlingError"] * len(items)  # botocore's own retries ran out; nothing was written
             raise
 
-    def _lease_remaining(self, run):
-        item = self.ddb.get_item(TableName=self.table, Key=self._lease_key(run), ConsistentRead=True,
-                                 ProjectionExpression="remaining").get("Item")
-        return int(item["remaining"]["N"]) if item and "remaining" in item else None
-
-    def _grants(self, run, cost):
+    def _grants(self, run, cost, tenant, agent):
         """(grant, lease remaining it assumes) to try in order: a full chunk, then only the shortfall, so the
-        last cents of a tenant stay usable even when part of them already sits in this run's lease."""
+        last cents of a tenant stay usable even when part of them already sits in this run's lease.
+        (None, None) means the lease changed since the fast path failed (a draw, refund or close landed): retry."""
         first = max(self.chunk, cost)
         yield first, None
-        r = self._lease_remaining(run)
-        short = cost - (r or 0)
-        if 0 < short < first:
-            yield short, r
+        item = self.ddb.get_item(TableName=self.table, Key=self._lease_key(run), ConsistentRead=True).get("Item")
+        if not item or "remaining" not in item:
+            if cost < first:  # includes a free call on a new run: it needs the lease, not money
+                yield cost, None
+            return
+        r = int(item["remaining"]["N"])
+        usable = ("closed" not in item and item.get("tenant", {}).get("S") == tenant
+                  and (agent is None or item.get("agent", {}).get("S", agent) == agent))
+        if r >= cost or not usable:  # the lease changed since the fast path failed: start over
+            yield None, None
+            return
+        if cost - r < first:
+            yield cost - r, r
 
     def charge(self, tenant, run, cost, pre=(), agent=None):
         """Debit `cost` from the run's lease, drawing from the tenant when the lease runs low.
@@ -170,7 +184,10 @@ class Budget:
                 raise RuntimeError(f"unexpected cancellation on charge: {reasons}")
             # Slow path: draw a chunk (or, if the tenant has less than a chunk left, just the shortfall).
             conflict = False
-            for grant, expect in self._grants(run, cost):
+            for grant, expect in self._grants(run, cost, tenant, agent):
+                if grant is None:
+                    conflict = True
+                    break
                 draw = {"Update": {
                     "TableName": self.table, "Key": self._budget_key(tenant),
                     "UpdateExpression": "SET available = available - :g",
@@ -253,7 +270,8 @@ class Budget:
                     self.ddb.put_item(TableName=self.table, ConditionExpression="attribute_not_exists(pk)", Item={
                         **self._lease_key(run), "tenant": {"S": tenant}, **({"agent": {"S": agent}} if agent else {}),
                         "remaining": _n(0), "spent": _n(0), "expires_at": _n(int(self.clock())),
-                        "closed": _n(int(self.clock()))})
+                        # It holds no money, so it may expire (with the journal's retention) instead of piling up.
+                        "closed": _n(int(self.clock())), "ttl": _n(int(self.clock()) + EMPTY_LEASE_TTL_S)})
                     return 0
                 except ClientError as e:
                     if _code(e) != "ConditionalCheckFailedException":

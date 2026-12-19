@@ -13,12 +13,18 @@ def _cedar_str(s):
 
 
 def cedar_value(v):
-    """Cedar has no float or null, and either one fails the whole request. Pass them as strings
-    (a policy comparing them numerically then errors, which denies)."""
+    """Agent arguments as Cedar values. Cedar has no float or null, and either one fails the whole request:
+    a whole float (0.0) becomes a Long, so `amount == 0` still matches it; other floats and null become
+    strings (ordering comparisons on them error, which denies). Keys starting with "__" are refused: Cedar's
+    JSON format reads {"__entity": ...} / {"__extn": ...} as typed values, which an agent could forge."""
     if isinstance(v, dict):
+        if any(str(k).startswith("__") for k in v):
+            raise ValueError("argument keys starting with '__' are not allowed")
         return {str(k): cedar_value(x) for k, x in v.items()}
     if isinstance(v, list):
         return [cedar_value(x) for x in v]
+    if isinstance(v, float) and v.is_integer() and abs(v) < 2 ** 63:
+        return int(v)
     if v is None or isinstance(v, float):
         return json.dumps(v)
     return v

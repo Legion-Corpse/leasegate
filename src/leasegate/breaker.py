@@ -22,7 +22,7 @@ class Breaker:
     def __init__(self, table, max_repeats=5, window_s=60, clock=time.time):
         self.table, self.max_repeats, self.window_s, self.clock = table, max_repeats, window_s, clock
 
-    def window_update(self, run, call_hash):
+    def window_update(self, run, call_hash, max_repeats=None):
         # call_hash: the call's shape signature (leasegate.similarity), so rephrased repeats share a window.
         """TransactWriteItems Update that counts this call; its condition fails once the window is full."""
         now = int(self.clock())
@@ -34,20 +34,21 @@ class Breaker:
             "ConditionExpression": "attribute_not_exists(hits) OR hits < :max",
             # Table TTL attribute. Leases use expires_at, which must never be a TTL (it would delete money).
             "ExpressionAttributeNames": {"#ttl": "ttl"},
-            "ExpressionAttributeValues": {":one": {"N": "1"}, ":max": {"N": str(self.max_repeats)},
+            "ExpressionAttributeValues": {":one": {"N": "1"}, ":max": {"N": str(max_repeats or self.max_repeats)},
                                           ":ttl": {"N": str((bucket + 2) * self.window_s)}},
         }}
 
     @staticmethod
     def window_undo(window_update):
         """Take back the count of a call that never ran (used inside a refund). Unconditional, so the
-        refund can't fail on it; if the window item already expired this leaves a harmless -1."""
+        refund can't fail on it; if the window item already expired, this recreates it at -1 with a TTL."""
         return {"Update": {
             "TableName": window_update["Update"]["TableName"],
             "Key": window_update["Update"]["Key"],
-            "UpdateExpression": "ADD hits :minus_one",
-            "ExpressionAttributeValues": {":minus_one": {"N": "-1"}},
+            "UpdateExpression": "ADD hits :minus_one SET #ttl = if_not_exists(#ttl, :ttl)",
+            "ExpressionAttributeNames": {"#ttl": "ttl"},
+            "ExpressionAttributeValues": {":minus_one": {"N": "-1"}, ":ttl": {"N": str(int(time.time()) + 86400)}},
         }}
 
-    def tripped(self):
-        return LoopDetected(f"more than {self.max_repeats} identical calls within {self.window_s}s")
+    def tripped(self, max_repeats=None):
+        return LoopDetected(f"more than {max_repeats or self.max_repeats} calls of the same shape within {self.window_s}s")

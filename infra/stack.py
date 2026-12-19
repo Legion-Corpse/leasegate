@@ -1,7 +1,10 @@
+from leasegate.handler import FUNCTION_TIMEOUT_S
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_apigatewayv2 as apigw
 from aws_cdk import aws_athena as athena
 from aws_cdk import aws_budgets as budgets
+from aws_cdk import aws_cloudwatch as cw
+from aws_cdk import aws_cloudwatch_actions as cw_actions
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as targets
@@ -11,14 +14,17 @@ from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_lambda_event_sources as sources
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_sns as sns
+from aws_cdk import aws_sns_subscriptions as subs
 from aws_cdk import aws_sqs as sqs
 from aws_cdk.aws_apigatewayv2_authorizers import HttpIamAuthorizer
 from aws_cdk.aws_apigatewayv2_integrations import HttpLambdaIntegration
 from constructs import Construct
 
 AUDIT_COLUMNS = [
-    ("run", "string"), ("step", "int"), ("state", "string"), ("agent", "string"), ("tenant", "string"),
+    ("run", "string"), ("step", "int"), ("state", "string"), ("attempt", "string"), ("agent", "string"), ("tenant", "string"),
     ("tool", "string"), ("cost_micros", "bigint"), ("started_at", "bigint"), ("ended_at", "bigint"), ("error", "string"),
+    ("seq", "string"),
 ]
 
 
@@ -35,8 +41,12 @@ class LeaseGateStack(Stack):
             # Only COMPLETED steps and breaker windows carry `ttl`. Never point TTL at a lease's
             # expires_at (it would delete money) or at unresolved steps (an ambiguous call would run again).
             time_to_live_attribute="ttl",
-            stream=dynamodb.StreamViewType.NEW_IMAGE,
-            removal_policy=RemovalPolicy.DESTROY,
+            # Old images too: deleting an unsettled step (a refund) is an audit event.
+            stream=dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
+            # Budgets and the journal live here: losing the journal would let completed steps run again.
+            point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
+                point_in_time_recovery_enabled=True),
+            removal_policy=RemovalPolicy.DESTROY,  # a portfolio stack must tear down cleanly; RETAIN in production
         )
 
         bucket = s3.Bucket(
@@ -72,16 +82,17 @@ class LeaseGateStack(Stack):
             conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["MOCKFX"]}},
         ))
 
-        gateway = fn("Gateway", "leasegate.handler.handler", memory=int(ctx("gatewayMemory") or 512),
+        # 20 s: the handler refuses to forward with less than ~15 s left (forward + journal write, worst case).
+        gateway = fn("Gateway", "leasegate.handler.handler", memory=int(ctx("gatewayMemory") or 512), timeout=FUNCTION_TIMEOUT_S,
                      MOCK_FUNCTION_NAME=mock.function_name, EXPECTED_ACCOUNT_ID=self.account)
         # Item-level actions only: no Scan, no BatchWrite. TransactWriteItems is authorized per item action.
-        table.grant(gateway, "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem",
-                    "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem")
+        table.grant(gateway, "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem")
         mock.grant_invoke(gateway)
 
         writer = fn("AuditWriter", "audit.writer.handler", memory=128, timeout=30, AUDIT_BUCKET=bucket.bucket_name)
         bucket.grant_put(writer, "audit/*")
-        # Batches that still fail after retries land here instead of vanishing from the audit trail.
+        # Batches that still fail after retries land here. For a stream source the message holds the batch's
+        # shard and sequence numbers, not the records: replay within the stream's 24 h retention (alarm below).
         audit_dlq = sqs.Queue(self, "AuditDlq", retention_period=Duration.days(14), enforce_ssl=True)
         writer.add_event_source(sources.DynamoEventSource(
             table,
@@ -91,15 +102,25 @@ class LeaseGateStack(Stack):
             retry_attempts=3,
             bisect_batch_on_error=True,
             on_failure=sources.SqsDlq(audit_dlq),
-            # Finished steps only: IN_FLIGHT claims would wake the writer just to be dropped.
-            filters=[lambda_.FilterCriteria.filter({"dynamodb": {"NewImage": {
-                "sk": {"S": lambda_.FilterRule.begins_with("STEP#")},
-                "state": {"S": lambda_.FilterRule.or_("COMPLETED", "UNKNOWN")}}}})],
+            # Step transitions only: finished steps, and deletions of unsettled ones (refunds). IN_FLIGHT claims
+            # and TTL expiry of COMPLETED steps would wake the writer just to be dropped.
+            filters=[
+                lambda_.FilterCriteria.filter({"eventName": lambda_.FilterRule.or_("INSERT", "MODIFY"),
+                                               "dynamodb": {"NewImage": {
+                    "sk": {"S": lambda_.FilterRule.begins_with("STEP#")},
+                    "state": {"S": lambda_.FilterRule.or_("COMPLETED", "UNKNOWN")}}}}),
+                lambda_.FilterCriteria.filter({"eventName": lambda_.FilterRule.is_equal("REMOVE"),
+                                               "dynamodb": {"OldImage": {
+                    "sk": {"S": lambda_.FilterRule.begins_with("STEP#")},
+                    "state": {"S": lambda_.FilterRule.or_("IN_FLIGHT", "UNKNOWN")}}}}),
+            ],
         ))
 
         reclaimer = fn("Reclaim", "audit.reclaim.handler", memory=128, timeout=120)
         table.grant(reclaimer, "dynamodb:Scan", "dynamodb:GetItem", "dynamodb:UpdateItem")
-        events.Rule(self, "ReclaimSweep", schedule=events.Schedule.rate(Duration.hours(6)),
+        # Every 15 min: a dead gateway's IN_FLIGHT step surfaces as UNKNOWN within ~17 min, and an abandoned
+        # lease's money is back within ~30 min. ~2,900 invocations a month, inside the free tier.
+        events.Rule(self, "ReclaimSweep", schedule=events.Schedule.rate(Duration.minutes(15)),
                     targets=[targets.LambdaFunction(reclaimer)])
 
         # --- API: POST /mcp, IAM (SigV4) auth, throttled ---
@@ -178,6 +199,21 @@ class LeaseGateStack(Stack):
                     for pct in (20, 60, 100)
                 ],
             )
+
+        # --- Operational alarms (4 of the 10 free): audit batches lost, background jobs failing, gateway crashing ---
+        topic = sns.Topic(self, "Alarms")
+        if email:
+            topic.add_subscription(subs.EmailSubscription(email))
+        for name, metric in {
+            "AuditDlqNotEmpty": audit_dlq.metric_approximate_number_of_messages_visible(period=Duration.minutes(5)),
+            "AuditWriterErrors": writer.metric_errors(period=Duration.minutes(5)),
+            "ReclaimErrors": reclaimer.metric_errors(period=Duration.minutes(15)),
+            "GatewayErrors": gateway.metric_errors(period=Duration.minutes(5)),  # crashes/timeouts; refusals aren't errors
+        }.items():
+            alarm = cw.Alarm(self, name, metric=metric, threshold=0, evaluation_periods=1,
+                             comparison_operator=cw.ComparisonOperator.GREATER_THAN_THRESHOLD,
+                             treat_missing_data=cw.TreatMissingData.NOT_BREACHING)
+            alarm.add_alarm_action(cw_actions.SnsAction(topic))
 
         CfnOutput(self, "ApiUrl", value=f"{api.api_endpoint}/mcp")
         CfnOutput(self, "TableName", value=table.table_name)

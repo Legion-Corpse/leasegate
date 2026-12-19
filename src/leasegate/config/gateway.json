@@ -16,6 +16,6 @@
   },
   "default_server": "mock",
   "forward_timeout_s": 3,
-  "breaker": {"max_repeats": 5, "window_s": 60},
+  "breaker": {"max_repeats": 5, "window_s": 600},
   "lease": {"chunk_micros": 100000, "ttl_s": 900}
 }

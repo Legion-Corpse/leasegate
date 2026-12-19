@@ -22,7 +22,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from leasegate.similarity import exact_signature, shape_signature, simhash, trigrams  # noqa: E402
+import hashlib  # noqa: E402
+
+from leasegate.similarity import _canon, exact_signature, shape_signature  # noqa: E402
 
 CITIES = ["SEA", "JFK", "SFO", "LAX", "ORD", "BOS", "DEL", "BOM", "LHR", "CDG", "NRT", "SYD", "DXB", "SIN"]
 TOPICS = ["flights", "hotels", "trains", "car rental", "weather", "visa rules", "restaurants", "museums"]
@@ -88,6 +90,24 @@ def stuck_after_work(r):
     return healthy_workflow(r)[:4] + stuck_rephrase(r)
 
 
+# Held out: written after the deployed rule was frozen, to show where it fails rather than to tune it.
+
+def stuck_nonce(r):
+    """Stamps every retry with a fresh request id (digits the shape rule keeps)."""
+    q = _query(r)
+    return [("search", {"q": q, "request_id": str(r.randint(10 ** 9, 10 ** 10))}) for _ in range(r.randint(10, 20))]
+
+
+SYNONYMS = {"find": ["find", "look up", "search for", "get me", "show"], "cheap": ["cheap", "budget", "low-cost", "affordable"]}
+
+
+def stuck_synonym(r):
+    """Rephrases with different words each time, not just a different order."""
+    a, b = r.sample(CITIES, 2)
+    return [("search", {"q": f"{r.choice(SYNONYMS['find'])} {r.choice(SYNONYMS['cheap'])} flights {a} {b}"})
+            for _ in range(r.randint(10, 20))]
+
+
 # --- healthy agents (label 0) ---
 
 def healthy_research(r):
@@ -133,19 +153,30 @@ def healthy_multilingual(r):
     return [("search", {"q": q}) for q in r.sample(qs, r.randint(6, 10))]
 
 
+def healthy_daily_report(r):
+    """One report per day: ISO dates differ, times are all midnight."""
+    return [("search", {"q": "daily sales report", "start": f"2026-12-{d:02d}T00:00:00Z"}) for d in range(1, r.randint(6, 15))]
+
+
+def healthy_health_checks(r):
+    return [("search", {"q": f"http://10.0.0.{i}:8080/health"}) for i in range(1, r.randint(6, 15))]
+
+
 def healthy_batch_math(r):
     return [("add", {"a": r.randint(1, 10_000), "b": r.randint(1, 10_000)}) for _ in range(r.randint(8, 25))]
 
 
 STUCK = [stuck_exact, stuck_counter, stuck_rephrase, stuck_typo, stuck_timestamp, stuck_cycle, stuck_after_work]
+HELD_OUT_STUCK = [stuck_nonce, stuck_synonym]
 HEALTHY = [healthy_research, healthy_pagination, healthy_polling, healthy_workflow, healthy_batch_math,
-           healthy_id_lookup, healthy_url_crawl, healthy_date_sweep, healthy_multilingual]
+           healthy_id_lookup, healthy_url_crawl, healthy_date_sweep, healthy_multilingual,
+           healthy_daily_report, healthy_health_checks]
 
 
-def episodes(n_per_kind=40, seed=7):
+def episodes(n_per_kind=40, seed=7, stuck=None):
     r = random.Random(seed)
     eps = []
-    for kinds, label in ((STUCK, 1), (HEALTHY, 0)):
+    for kinds, label in ((stuck or STUCK, 1), (HEALTHY, 0)):
         for kind in kinds:
             eps += [(kind.__name__, label, kind(r)) for _ in range(n_per_kind)]
     return eps
@@ -165,6 +196,20 @@ def counting(signatures):
                 return i
         return None
     return detector
+
+
+def trigrams(tool, args):
+    s = f"{tool} {_canon(args).lower()}"
+    return [s[i:i + 3] for i in range(len(s) - 2)]
+
+
+def simhash(tool, args, bits=64):
+    acc = [0] * bits
+    for g in trigrams(tool, args):
+        h = int.from_bytes(hashlib.blake2b(g.encode(), digest_size=8).digest(), "big")
+        for i in range(bits):
+            acc[i] += 1 if h >> i & 1 else -1
+    return sum(1 << i for i in range(bits) if acc[i] > 0)
 
 
 def _bands(tool, args, n=4):
@@ -219,6 +264,39 @@ def evaluate(eps, thresholds=range(3, 13)):
     return rows
 
 
+# --- the deployed rule: at most `limit` calls of one shape per fixed `window_s` window, at a given pace ---
+
+PACES = {"fast (1-3 s/call)": (1, 3), "LLM turn (4-12 s/call)": (4, 12), "slow (15-40 s/call)": (15, 40)}
+
+
+def windowed(trace, gaps, limit=5, window_s=60, run_cap=None, phase=0.0):
+    """Index where the deployed breaker trips, given the seconds between calls. run_cap: also trip past
+    that many calls of one shape in the whole run (one more conditional ADD in the same transaction)."""
+    per_window, per_run, t = Counter(), Counter(), phase
+    for i, ((tool, args), gap) in enumerate(zip(trace, gaps), 1):
+        t += gap
+        s = shape_signature(tool, args)
+        per_window[(s, int(t // window_s))] += 1
+        per_run[s] += 1
+        if per_window[(s, int(t // window_s))] > limit or (run_cap and per_run[s] > run_cap):
+            return i
+    return None
+
+
+def timing(eps, seed=11, window_s=600, run_cap=None):
+    r = random.Random(seed)
+    out = {}
+    for pace, (lo, hi) in PACES.items():
+        hits = {0: [], 1: []}
+        for _, label, trace in eps:
+            gaps = [r.uniform(lo, hi) for _ in trace]
+            hits[label].append(windowed(trace, gaps, window_s=window_s, run_cap=run_cap,
+                                        phase=r.uniform(0, window_s)) is not None)
+        out[pace] = {"recall": round(sum(hits[1]) / len(hits[1]), 3),
+                     "false_positive_rate": round(sum(hits[0]) / len(hits[0]), 3)}
+    return out
+
+
 def main():
     eps = episodes()
     t0 = time.perf_counter()
@@ -229,8 +307,20 @@ def main():
         if row["k"] in (5, 8):
             print(f"{row['detector']:<30}{row['k']:>3}{row['recall']:>8}{row['false_positive_rate']:>7}"
                   f"{str(row['median_calls_to_trip']):>7}{str(row['counter_items_per_call']):>7}")
+    held = episodes(seed=7, stuck=HELD_OUT_STUCK)
+    held_rows = [row for row in evaluate(held, thresholds=[5])]
+    print("\nheld-out stuck kinds (written after the rule was frozen), k=5:")
+    for row in held_rows:
+        print(f"  {row['detector']:<30} recall={row['recall']}")
+    print("\nshape breaker (5 per fixed window) at different agent paces:")
+    pace_rows = {"60 s window (v1-v5)": timing(eps, window_s=60), "600 s window (deployed)": timing(eps, window_s=600)}
+    for variant, by_pace in pace_rows.items():
+        for pace, m in by_pace.items():
+            print(f"  {variant:<22}{pace:<24} recall={m['recall']:<6} FPR={m['false_positive_rate']}")
     out = ROOT / "bench" / "results" / f"loops-{time.strftime('%Y%m%dT%H%M%S')}.json"
-    out.write_text(json.dumps({"episodes": len(eps), "seed": 7, "rows": rows}, indent=2))
+    out.write_text(json.dumps({"episodes": len(eps), "seed": 7, "rows": rows,
+                               "held_out": [{k: r[k] for k in ("detector", "recall")} for r in held_rows],
+                               "timing": pace_rows}, indent=2))
     print("\ntripped by kind at k=5:")
     for row in rows:
         if row["k"] == 5:

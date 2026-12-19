@@ -1,0 +1,26 @@
+{
+  "label": "v6: final, after batch review (bridge marker, audit seq, resolve undo)",
+  "start": 1797682323,
+  "end": 1797682453,
+  "overhead": {
+    "calls": "3126",
+    "p50": "19.0778",
+    "p90": "21.1888",
+    "p99": "23.7461",
+    "max": "261.04",
+    "upstream_p50": "12.7908",
+    "upstream_p99": "23.2994"
+  },
+  "duration": {
+    "invocations": "3128",
+    "p50": "33.8263",
+    "p99": "45.7453",
+    "max": "1112.58",
+    "peak_mb": "109"
+  },
+  "cold_starts": {
+    "n": "2",
+    "p50": "239.47",
+    "max": "413.69"
+  }
+}

@@ -12,24 +12,40 @@ import sys
 from .client import SignedClient, session_for
 
 
-STEP_CONFLICT, UPSTREAM_UNKNOWN, RETRYABLE = -32003, -32004, -32006
+BUDGET_EXHAUSTED, STEP_CONFLICT, UPSTREAM_UNKNOWN, LOOP_DETECTED, RETRYABLE, UPSTREAM_REFUSED = (
+    -32002, -32003, -32004, -32005, -32006, -32008)
+# Refusals the gateway only gives after finding nothing of this call at the step (it checks the step first).
+_NOT_AT_STEP = {BUDGET_EXHAUSTED, LOOP_DETECTED, UPSTREAM_REFUSED}
 
 
 def _held(resp):
     """True if the call's step is still unresolved (in flight, or outcome unknown). Re-sending the same call
     must land on the same step, where the gateway keeps refusing it, never on a fresh step where it would run."""
     err = (resp or {}).get("error") or {}
-    reason = err.get("data", {}).get("reason") if isinstance(err.get("data"), dict) else None
-    return err.get("code") == UPSTREAM_UNKNOWN or (err.get("code") == STEP_CONFLICT and reason in ("IN_FLIGHT", "UNKNOWN"))
+    data = err.get("data") if isinstance(err.get("data"), dict) else {}
+    if not data.get("leasegate/gateway"):
+        return False  # a tool's own error with the same code is a recorded outcome
+    return err.get("code") == UPSTREAM_UNKNOWN or (err.get("code") == STEP_CONFLICT and data.get("reason") in ("IN_FLIGHT", "UNKNOWN"))
 
 
-def relay(lines, send, run, start_step=0, out=sys.stdout):
-    """Relay stdin to the gateway. A step number is consumed only when the call settled, not on a transport
-    error or a retryable refusal (nothing ran). A call whose step is unresolved is fenced: whenever the agent
-    sends that same call again in this session, it goes to the same step, where the gateway keeps refusing it.
-    A restarted agent that repeats its call sequence gets the same numbering."""
+def relay(lines, send, run, start_step=0, out=sys.stdout, fenced=None):
+    """Relay stdin to the gateway.
+
+    A step number is used up only when the gateway journaled something at it: a result, an unresolved
+    claim, or another call's entry (ARGS_MISMATCH). Refusals that write nothing (policy, budget, loop,
+    retryable, invalid) leave it free.
+
+    A call whose outcome isn't known is fenced: an unresolved step (-32004, or -32003 IN_FLIGHT/UNKNOWN),
+    or a transport failure, where the gateway may have run it and the answer was lost. Whenever the agent
+    sends that same call again in this session it goes to the same step, where it either replays or keeps
+    being refused; it never lands on a fresh step where it would run a second time. A recorded outcome
+    lifts the fence. A refusal that proves the call isn't journaled at its step (budget, loop, refused
+    upstream) keeps it pinned there, because its number is already used up and the call must run there
+    for a restarted agent to number the same way, but its outcome is no longer unknown, so the run can
+    still be closed. A restarted agent that repeats its call sequence gets the same numbering."""
     step = start_step
-    fenced = {}  # (tool, args) of an unresolved call -> its step
+    fenced = {} if fenced is None else fenced  # (tool, args) of a call whose outcome isn't known -> its step
+    pinned = {}  # (tool, args) known not to be journaled at its reserved step -> that step
     for line in lines:
         line = line.strip()
         if not line:
@@ -46,21 +62,36 @@ def relay(lines, send, run, start_step=0, out=sys.stdout):
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             args = params.get("arguments")
             call = json.dumps([params.get("name"), {} if args is None else args], sort_keys=True)  # as the gateway sees it
-            s = fenced.get(call, step)
+            s = fenced.get(call, pinned.get(call, step))
             meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
             msg["params"] = {**params, "_meta": {**meta, "leasegate/run": run, "leasegate/step": s}}
         try:
             resp = send(msg)
-        except Exception as e:  # transport failure: report it, keep serving, don't consume the step
+            lost = False
+        except Exception as e:  # transport failure: keep serving; the call may or may not have run
             msg_id = msg.get("id") if isinstance(msg, dict) else None
-            resp = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": RETRYABLE, "message": f"gateway unreachable: {e}"}}
-        else:
-            if is_call and _held(resp):
+            resp = {"jsonrpc": "2.0", "id": msg_id, "error": {
+                "code": RETRYABLE, "message": f"gateway unreachable ({type(e).__name__}); resend the same call"}}
+            lost = True
+        if is_call:
+            r = resp if isinstance(resp, dict) else {}
+            err = r.get("error") if isinstance(r.get("error"), dict) else {}
+            data = err.get("data") if isinstance(err.get("data"), dict) else {}
+            mismatch = err.get("code") == STEP_CONFLICT and data.get("reason") == "ARGS_MISMATCH"
+            if lost or _held(r):
                 fenced[call] = s
-                step += s == step  # this number is taken now; new calls get the next one
-            elif is_call and (resp or {}).get("error", {}).get("code") != RETRYABLE:
-                fenced.pop(call, None)  # settled (e.g. resolved by an operator and run, or replayed)
+                pinned.pop(call, None)
+                step += s == step  # this number may be taken; new calls get the next one
+            elif "result" in r or (err and not data.get("leasegate/gateway")):
+                fenced.pop(call, None)  # ran or replayed (a tool's own error is its recorded outcome): settled
+                pinned.pop(call, None)
                 step += s == step
+            elif mismatch:
+                fenced.pop(call, None)  # another call owns this step (a restarted agent that diverged)
+                pinned.pop(call, None)
+                step += s == step
+            elif err.get("code") in _NOT_AT_STEP and call in fenced:
+                pinned[call] = fenced.pop(call)  # not journaled at its step: no longer unknown, still reserved
         if resp is not None:
             out.write(json.dumps(resp) + "\n")
             out.flush()
@@ -78,9 +109,13 @@ def main(argv=None):
     client = SignedClient(a.gateway)
     if a.role_arn:
         client.session = session_for(a.role_arn, client.region)
-    relay(sys.stdin, client.send, a.run, a.start_step)
+    fenced = {}
+    relay(sys.stdin, client.send, a.run, a.start_step, fenced=fenced)
     # Clean EOF only: after a crash the lease stays open for the restarted agent (the reclaimer frees it otherwise).
-    if not a.no_close:
+    if fenced:
+        print(f"leasegate: run {a.run} left open: {len(fenced)} call(s) with unknown outcome; "
+              f"resolve them, then restart with the same run id", file=sys.stderr)
+    elif not a.no_close:
         resp = client.send({"jsonrpc": "2.0", "id": "close", "method": "leasegate/closeRun", "params": {"run": a.run}})
         print(f"leasegate: closed run {a.run}: {resp}", file=sys.stderr)
     return 0

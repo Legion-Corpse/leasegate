@@ -19,12 +19,20 @@ class UpstreamError(Exception):
 
 
 class UpstreamNotExecuted(UpstreamError):
-    """The call certainly did not run (throttled, refused, missing). Safe to refund and retry."""
+    """The call certainly did not run. Refund it. `retryable`: a retry may succeed (throttled, not ready,
+    never connected); otherwise it's permanent (missing, forbidden, malformed) and a retry would loop."""
+
+    def __init__(self, message, retryable=True):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 # Lambda Invoke errors raised before the function code runs.
-_NOT_RUN_CODES = {"TooManyRequestsException", "ResourceNotFoundException", "AccessDeniedException",
-                  "ResourceNotReadyException", "EC2ThrottledException", "InvalidParameterValueException"}
+_NOT_RUN_RETRYABLE = {"TooManyRequestsException", "ResourceNotReadyException", "EC2ThrottledException"}
+_NOT_RUN_PERMANENT = {"ResourceNotFoundException", "AccessDeniedException", "InvalidParameterValueException"}
+# HTTP statuses that mean the server refused the request before any handler ran (method, size, media type).
+# Not 401/403/404: an MCP server's handler may return those after acting, so they stay "maybe ran".
+_HTTP_PERMANENT = {405, 413, 415}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -53,7 +61,7 @@ class Forwarder:
         """Send one JSON-RPC message. Returns the parsed response, or None for notifications."""
         target = os.path.expandvars(target)
         if not target.startswith(("lambda:", "https://")):
-            raise UpstreamNotExecuted(f"unsupported target {target!r}")
+            raise UpstreamNotExecuted(f"unsupported target {target!r}", retryable=False)
         try:
             if target.startswith("lambda:"):
                 return self._invoke(target[len("lambda:"):], message)
@@ -63,10 +71,14 @@ class Forwarder:
         except (EndpointConnectionError, ConnectTimeoutError) as e:  # never connected, so never sent
             raise UpstreamNotExecuted(f"{type(e).__name__}: {e}") from e
         except ClientError as e:
-            cls = UpstreamNotExecuted if e.response["Error"]["Code"] in _NOT_RUN_CODES else UpstreamError
-            raise cls(f"{e.response['Error']['Code']}: {e}") from e
+            code = e.response["Error"]["Code"]
+            if code in _NOT_RUN_RETRYABLE or code in _NOT_RUN_PERMANENT:
+                raise UpstreamNotExecuted(f"{code}: {e}", retryable=code in _NOT_RUN_RETRYABLE) from e
+            raise UpstreamError(f"{code}: {e}") from e
         except urllib.error.HTTPError as e:
-            raise (UpstreamNotExecuted if e.code == 429 else UpstreamError)(f"HTTP {e.code}") from e
+            if e.code == 429 or e.code in _HTTP_PERMANENT:
+                raise UpstreamNotExecuted(f"HTTP {e.code}", retryable=e.code == 429) from e
+            raise UpstreamError(f"HTTP {e.code}") from e
         except urllib.error.URLError as e:
             refused = isinstance(e.reason, (ConnectionRefusedError, socket.gaierror))
             raise (UpstreamNotExecuted if refused else UpstreamError)(f"URLError: {e.reason}") from e

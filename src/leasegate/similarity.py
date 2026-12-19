@@ -7,7 +7,6 @@ shape_signature: the same call with the parts a stuck agent tends to vary taken 
     attempt 4" share a shape. Every other number is kept: IDs, paths, dates, amounts and pages are usually
     the payload, and masking them made pagination, batch arithmetic and ID lookups look like loops
     (bench/loops/eval.py).
-simhash: a 64-bit SimHash over character trigrams, used offline (bench/loops) to compare detectors.
 """
 import hashlib
 import json
@@ -15,9 +14,11 @@ import re
 
 FILLER = {"a", "an", "the", "please", "again", "now", "try", "retry", "attempt", "once", "more", "just"}
 # What a stuck agent bumps between identical requests: retry counters and timestamps.
+# Times of day go; dates stay (a daily sweep is not a loop). The bare H:MM rule can't follow a digit, dot
+# or colon, so "10.0.0.1:80" and ratios keep their numbers.
 _VARYING = re.compile(r"\b(?:attempt|try|retry|round|iteration|take)\s*(?:no\.?|number|#)?\s*\d+"
-                      r"|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?"
-                      r"|\b\d{1,2}:\d{2}(?::\d{2})?\b")
+                      r"|(?<=\d{4}-\d{2}-\d{2})[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?"
+                      r"|(?<![\d.:])\b\d{1,2}:\d{2}(?::\d{2})?\b(?![.:]?\d)")
 
 
 def _canon(v):
@@ -44,16 +45,3 @@ def _shape(v):
 def shape_signature(tool, args):
     return hashlib.sha256(_canon({"tool": tool, "args": _shape(args)}).encode()).hexdigest()
 
-
-def trigrams(tool, args):
-    s = f"{tool} {_canon(args).lower()}"
-    return [s[i:i + 3] for i in range(len(s) - 2)]
-
-
-def simhash(tool, args, bits=64):
-    acc = [0] * bits
-    for g in trigrams(tool, args):
-        h = int.from_bytes(hashlib.blake2b(g.encode(), digest_size=8).digest(), "big")
-        for i in range(bits):
-            acc[i] += 1 if h >> i & 1 else -1
-    return sum(1 << i for i in range(bits) if acc[i] > 0)

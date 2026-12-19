@@ -20,8 +20,9 @@ from leasegate.client import SignedClient, session_for  # noqa: E402
 
 
 def word(n):
-    """n -> a, b, ..., z, aa, ab, ... Distinct calls must differ in words: the loop breaker ignores digits in
-    strings (an agent bumping "attempt 3" to "attempt 4" is still looping)."""
+    """n -> a, b, ..., z, aa, ab, ... so that distinct traffic has distinct words. The loop breaker's shape
+    signature ignores case, punctuation, word order and filler words, and drops retry counters ("attempt 3",
+    "try #4") and timestamps (other numbers are kept): calls meant to be distinct should differ in words."""
     s, n = "", n + 1
     while n:
         n, r = divmod(n - 1, 26)

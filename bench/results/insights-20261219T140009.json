@@ -1,0 +1,26 @@
+{
+  "label": "v6: third review round, 600 s window, 20 s timeout, 2 workers, starts cold",
+  "start": 1797668855,
+  "end": 1797668985,
+  "overhead": {
+    "calls": "3163",
+    "p50": "19.0588",
+    "p90": "21.2524",
+    "p99": "27.3672",
+    "max": "235.11",
+    "upstream_p50": "12.2252",
+    "upstream_p99": "24.7492"
+  },
+  "duration": {
+    "invocations": "3165",
+    "p50": "32.8928",
+    "p99": "47.4687",
+    "max": "989.8",
+    "peak_mb": "111"
+  },
+  "cold_starts": {
+    "n": "2",
+    "p50": "229.59",
+    "max": "232.01"
+  }
+}

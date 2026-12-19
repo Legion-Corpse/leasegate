@@ -2,6 +2,8 @@
 
   Local (in-process gateway, moto DynamoDB; no AWS account needed):
     python bench/chaos/harness.py --local
+  Same scenarios against a naive gateway (bench/chaos/naive.py), for comparison:
+    python bench/chaos/harness.py --local --naive
   Deployed stack (run `leasegate seed-budget --tenant bench --cap-usd 20` first):
     python bench/chaos/harness.py --url <ApiUrl> --role-arn <LeaseGateBenchAgentArn> --table <TableName>
 
@@ -31,8 +33,8 @@ TENANT = "bench"
 class Env:
     """What every scenario needs: a client for the bench agent and read access to the table."""
 
-    def __init__(self, send, ddb, table, slow_ms, run_prefix, max_inflight=None):
-        self.ddb, self.table, self.slow_ms, self.prefix = ddb, table, slow_ms, run_prefix
+    def __init__(self, send, ddb, table, slow_ms, run_prefix, max_inflight=None, naive=False):
+        self.ddb, self.table, self.slow_ms, self.prefix, self.naive = ddb, table, slow_ms, run_prefix, naive
         # Cap concurrent requests (each uses 2 Lambdas) so account concurrency limits aren't what we test.
         gate = threading.BoundedSemaphore(max_inflight) if max_inflight else None
 
@@ -80,8 +82,9 @@ class Env:
 
 
 def word(n):
-    """n -> a, b, ..., z, aa, ab, ... Distinct calls must differ in words: the loop breaker ignores digits in
-    strings (an agent bumping "attempt 3" to "attempt 4" is still looping)."""
+    """n -> a, b, ..., z, aa, ab, ... so that distinct traffic has distinct words. The loop breaker's shape
+    signature ignores case, punctuation, word order and filler words, and drops retry counters ("attempt 3",
+    "try #4") and timestamps (other numbers are kept): calls meant to be distinct should differ in words."""
     s, n = "", n + 1
     while n:
         n, r = divmod(n - 1, 26)
@@ -101,16 +104,19 @@ def code(resp):
 # --- scenarios: each returns (passed, details) ---
 
 def duplicate_retries(env, n):
-    """Every call sent 3x at once. Exactly one execution per step."""
+    """Every call sent 3x at once. Exactly one execution per step, and every step ends COMPLETED (not left
+    UNKNOWN for an operator because the duplicates' transactions got in the way of the journal write)."""
     def one(i):
         run = env.run_id("dup", i)
         for step in range(3):
             parallel(lambda _: env.call("charge_card", {"amount_cents": 100 + step}, run, step), range(3), workers=3)
         env.close(run)
-        return [env.side_effects(run, s) for s in range(3)]
-    counts = [c for row in parallel(one, range(n)) for c in row]
-    return all(c == 1 for c in counts), {"steps": len(counts), "executions": sum(counts),
-                                         "steps_run_more_than_once": sum(c > 1 for c in counts)}
+        return [(env.side_effects(run, s), env.step_state(run, s)) for s in range(3)]
+    rows = [r for row in parallel(one, range(n)) for r in row]
+    counts, unknown = [c for c, _ in rows], sum(state == "UNKNOWN" for _, state in rows)
+    return all(c == 1 for c in counts) and unknown == 0, {
+        "steps": len(counts), "executions": sum(counts), "steps_run_more_than_once": sum(c > 1 for c in counts),
+        "left_unknown": unknown}
 
 
 def kill_midrun(env, n):
@@ -144,10 +150,16 @@ def upstream_timeout(env, n):
         if not slow:
             return "ok" if "result" in first else "unexpected"
         retry = env.call("slow_echo", args, run, 0)
+        if env.naive:  # no UNKNOWN state to check: keep what the agent was told, first call and retry
+            return f"first: {first.get('error', {}).get('message')} | retry: {retry.get('error', {}).get('message')}"
         good = (code(first) == gw.UPSTREAM_UNKNOWN and retry.get("error", {}).get("data", {}).get("reason") == "UNKNOWN"
                 and env.step_state(run, 0) == "UNKNOWN")
         return "unknown_held" if good else "unexpected"
     out = parallel(one, range(n))
+    if env.naive:
+        slow = [o for o in out if o.startswith("first:")]
+        return False, {"calls": n, "timed_out": len(slow), "unknown_surfaced": 0, "blind_retry_refused": 0,
+                       "agent_saw": {o: slow.count(o) for o in set(slow)}, "unexpected": out.count("unexpected")}
     return "unexpected" not in out, {"calls": n, "timed_out_and_held": out.count("unknown_held"),
                                      "unexpected": out.count("unexpected")}
 
@@ -206,6 +218,21 @@ def runaway_loops(env, n, max_repeats=5):
                             "stopped_at_call": {str(k): stopped_at.count(k) for k in sorted(set(stopped_at), key=str)}}
 
 
+def naive_view(name, ok, details, env):
+    """NaiveGateway has no leases, so lease invariants become spend numbers (spent = cap - available; its
+    decrement is atomic). Pass conditions that can't apply to it become "n/a"."""
+    if "invariant" in details:
+        b = env.ddb.get_item(TableName=env.table, Key={"pk": {"S": f"TENANT#{TENANT}"}, "sk": {"S": "BUDGET"}},
+                             ConsistentRead=True)["Item"]
+        cap, available = int(b["cap"]["N"]), int(b["available"]["N"])
+        details = {**{k: v for k, v in details.items() if k != "invariant"},
+                   "cap": cap, "available": available, "spent": cap - available, "over_cap_micros": max(0, -available)}
+        ok = available >= 0 if name == "budget_race" else "n/a"
+    if name == "runaway_loops":  # each agent stops itself after 50 calls; None means the gateway never did
+        details["stopped_at_call"] = {("50+" if k == "None" else k): v for k, v in details["stopped_at_call"].items()}
+    return ok, details
+
+
 SCENARIOS = [duplicate_retries, kill_midrun, upstream_timeout, args_mismatch, runaway_loops, release_race, budget_race]
 
 
@@ -216,11 +243,14 @@ def main():
     p.add_argument("--role-arn")
     p.add_argument("--table")
     p.add_argument("--runs", type=int, default=50, help="runs per scenario")
+    p.add_argument("--naive", action="store_true", help="local mode: run against bench/chaos/naive.py instead")
     p.add_argument("--local-cap-usd", type=float, default=50.0, help="bench tenant cap in local mode")
     p.add_argument("--only", nargs="*", help="scenario names to run (default: all)")
     p.add_argument("--max-inflight", type=int, default=3,
                    help="deployed mode: max concurrent requests (new accounts allow 10 Lambda executions; each call uses 2)")
     a = p.parse_args()
+    if a.naive and not a.local:
+        p.error("--naive needs --local")
 
     with ExitStack() as stack:
         if a.local:
@@ -232,10 +262,13 @@ def main():
             ddb = AtomicRequests(boto3.client("dynamodb", region_name="us-east-1"))
             create_table(ddb, "chaos")
             mock_mcp._ddb = ddb
-            g = local_gateway(ddb, "chaos", timeout_s=3)
+            g = local_gateway(ddb, "chaos", timeout_s=5)  # generous: 90 threads share moto's one lock, and a slow fast call must not look lost
             g.budget.create(TENANT, round(a.local_cap_usd * 1_000_000))
-            env = Env(LocalClient(g, role_arn("LeaseGateBenchAgent")).send, ddb, "chaos", 6000, "local")
             mode = "local-moto"
+            if a.naive:
+                from naive import NaiveGateway
+                g, mode = NaiveGateway(ddb, "chaos", g.cfg, g.policy.policies, g.forwarder), "local-naive"
+            env = Env(LocalClient(g, role_arn("LeaseGateBenchAgent")).send, ddb, "chaos", 8000, "local", naive=a.naive)
         else:
             if not (a.url and a.role_arn and a.table):
                 p.error("--url, --role-arn and --table are required without --local")
@@ -251,15 +284,17 @@ def main():
         for scenario in [s for s in SCENARIOS if not a.only or s.__name__ in a.only]:
             t = time.perf_counter()
             ok, details = scenario(env, a.runs)
+            if a.naive:
+                ok, details = naive_view(scenario.__name__, ok, details, env)
             results[scenario.__name__] = {"passed": ok, "seconds": round(time.perf_counter() - t, 2), **details}
-            all_ok &= ok
-            print(f"{'PASS' if ok else 'FAIL'}  {scenario.__name__:<18} {json.dumps(details)}")
+            all_ok &= ok is not False
+            print(f"{'N/A ' if ok == 'n/a' else 'PASS' if ok else 'FAIL'}  {scenario.__name__:<18} {json.dumps(details)}")
 
     out = ROOT / "bench" / "results" / f"chaos-{mode}-{time.strftime('%Y%m%dT%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"mode": mode, "runs_per_scenario": a.runs, "passed": all_ok, "scenarios": results}, indent=2))
     print(f"\n{'ALL PASSED' if all_ok else 'FAILURES'}  ->  {out.relative_to(ROOT)}")
-    return 0 if all_ok else 1
+    return 0 if all_ok or a.naive else 1  # the naive baseline is expected to fail
 
 
 if __name__ == "__main__":

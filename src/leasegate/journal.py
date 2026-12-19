@@ -14,6 +14,9 @@ resolved, so time alone never lets an ambiguous call run again.
 import json
 import time
 
+from botocore.exceptions import ClientError
+
+STALE_AFTER_S = 120  # an IN_FLIGHT step this old has outlived any gateway invocation (20 s timeout)
 RESULT_LIMIT_BYTES = 350_000  # DynamoDB items cap at 400 KB; leave room for the other attributes
 RETENTION_S = 30 * 86400  # steps expire via table TTL; a run must finish (or be replayed) within this
 
@@ -25,6 +28,7 @@ class StepConflict(Exception):
 
 
 RESULT_NOT_RETAINED = -32007
+FINISH_CONFLICT_RETRIES = 4  # backoff 50 + 100 + 200 ms; conflicts are answered at once, so this adds well under 1 s
 
 
 class Journal:
@@ -35,8 +39,9 @@ class Journal:
         # Zero-padded so steps sort in order within a run.
         return {"pk": {"S": f"RUN#{run}"}, "sk": {"S": f"STEP#{int(step):06d}"}}
 
-    def claim_put(self, run, step, args_hash, agent, tenant, tool, attempt, cost=0):
-        """TransactWriteItems Put that claims a step if nobody has. No TTL until it completes."""
+    def claim_put(self, run, step, args_hash, agent, tenant, tool, attempt, cost=0, window=None):
+        """TransactWriteItems Put that claims a step if nobody has. No TTL until it completes.
+        window: the loop-breaker item's sort key, so `resolve --not-ran` can take the count back."""
         now = int(self.clock())
         return {"Put": {
             "TableName": self.table,
@@ -44,6 +49,7 @@ class Journal:
                 **self._key(run, step), "state": {"S": "IN_FLIGHT"}, "args_hash": {"S": args_hash},
                 "agent": {"S": agent}, "tenant": {"S": tenant}, "tool": {"S": tool}, "attempt": {"S": attempt},
                 "cost": {"N": str(cost)}, "started_at": {"N": str(now)},
+                **({"window": {"S": window}} if window else {}),
             },
             "ConditionExpression": "attribute_not_exists(pk)",
         }}
@@ -73,16 +79,26 @@ class Journal:
         names = {f"#{k}": k for k in attrs}
         values = {f":{k}": v for k, v in attrs.items()}
         sets = ", ".join(f"#{k} = :{k}" for k in attrs)
-        self.ddb.update_item(
-            TableName=self.table,
-            Key=self._key(run, step),
-            UpdateExpression=f"SET #state = :state, {sets}",
-            # Only the attempt that claimed the step may finish it (an operator reset + retry starts a new one).
-            ConditionExpression="#state = :in_flight AND attempt = :attempt",
-            ExpressionAttributeNames={"#state": "state", **names},
-            ExpressionAttributeValues={":state": {"S": state}, ":in_flight": {"S": "IN_FLIGHT"},
-                                       ":attempt": {"S": attempt}, **values},
-        )
+        for i in range(FINISH_CONFLICT_RETRIES):
+            try:
+                self.ddb.update_item(
+                    TableName=self.table,
+                    Key=self._key(run, step),
+                    UpdateExpression=f"SET #state = :state, {sets}",
+                    # Only the attempt that claimed the step may finish it (an operator reset + retry starts a new one).
+                    ConditionExpression="#state = :in_flight AND attempt = :attempt",
+                    ExpressionAttributeNames={"#state": "state", **names},
+                    ExpressionAttributeValues={":state": {"S": state}, ":in_flight": {"S": "IN_FLIGHT"},
+                                               ":attempt": {"S": attempt}, **values},
+                )
+                return
+            except ClientError as e:
+                # A duplicate of this call is mid-transaction on the step (its claim is about to fail). The
+                # write is conditioned on our attempt, so retrying is safe; giving up would leave a step
+                # that ran marked UNKNOWN. botocore doesn't retry this code itself.
+                if e.response["Error"]["Code"] != "TransactionConflictException" or i == FINISH_CONFLICT_RETRIES - 1:
+                    raise
+                time.sleep(0.05 * 2 ** i)
 
     def complete(self, run, step, attempt, outcome, cost):
         """Record the tool's outcome. Returns False if it was too big to keep: the step still completes
@@ -102,13 +118,14 @@ class Journal:
         self._finish(run, step, attempt, "UNKNOWN", error={"S": str(error)[:1000]}, cost={"N": str(cost)},
                      ended_at={"N": str(int(self.clock()))})
 
-    _STUCK = {"ConditionExpression": "#state IN (:in_flight, :unknown)",
-              "ExpressionAttributeNames": {"#state": "state"}}
+    # Both resolutions are bound to the attempt the operator inspected: if the step was resolved and retried
+    # in the meantime, the new attempt is left alone.
+    _UNSETTLED = "#state IN (:in_flight, :unknown) AND attempt = :attempt"
 
-    def _stuck_values(self, **extra):
-        return {"ExpressionAttributeValues": {":in_flight": {"S": "IN_FLIGHT"}, ":unknown": {"S": "UNKNOWN"}, **extra}}
+    def _unsettled_values(self, attempt):
+        return {":in_flight": {"S": "IN_FLIGHT"}, ":unknown": {"S": "UNKNOWN"}, ":attempt": {"S": attempt}}
 
-    def resolve_ran(self, run, step, outcome=None):
+    def resolve_ran(self, run, step, attempt, outcome=None):
         """Operator checked the tool: the call ran. The step completes (stays charged) and never runs again.
         `outcome` is the tool's result if the operator has it; otherwise replays get a not-retained error."""
         outcome = outcome or {"error": {"code": RESULT_NOT_RETAINED,
@@ -117,12 +134,15 @@ class Journal:
         self.ddb.update_item(
             TableName=self.table, Key=self._key(run, step),
             UpdateExpression="SET #state = :done, #result = :r, ended_at = :now, #ttl = :ttl",
-            ConditionExpression=self._STUCK["ConditionExpression"],
+            ConditionExpression=self._UNSETTLED,
             ExpressionAttributeNames={"#state": "state", "#result": "result", "#ttl": "ttl"},
-            **self._stuck_values(**{":done": {"S": "COMPLETED"}, ":r": {"S": json.dumps(outcome)},
-                                    ":now": {"N": str(now)}, ":ttl": {"N": str(now + self.retention_s)}}),
+            ExpressionAttributeValues={**self._unsettled_values(attempt), ":done": {"S": "COMPLETED"},
+                                       ":r": {"S": json.dumps(outcome)}, ":now": {"N": str(now)},
+                                       ":ttl": {"N": str(now + self.retention_s)}},
         )
 
-    def resolve_delete(self, run, step):
+    def resolve_delete(self, run, step, attempt):
         """TransactWriteItems Delete for an IN_FLIGHT/UNKNOWN step an operator confirmed did not run."""
-        return {"Delete": {"TableName": self.table, "Key": self._key(run, step), **self._STUCK, **self._stuck_values()}}
+        return {"Delete": {"TableName": self.table, "Key": self._key(run, step), "ConditionExpression": self._UNSETTLED,
+                           "ExpressionAttributeNames": {"#state": "state"},
+                           "ExpressionAttributeValues": self._unsettled_values(attempt)}}

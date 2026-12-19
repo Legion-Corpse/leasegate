@@ -159,12 +159,17 @@ def test_audit_writer_and_reclaim(gw, agent, ddb, monkeypatch, clock):
     writer._s3 = None
     call(agent, "echo", {"text": "x"})
     step = ddb.get_item(TableName=TABLE, Key={"pk": {"S": "RUN#demo/run-1"}, "sk": {"S": "STEP#000000"}})["Item"]
-    lease = ddb.get_item(TableName=TABLE, Key={"pk": {"S": "RUN#demo/run-1"}, "sk": {"S": "LEASE"}})["Item"]
-    out = writer.handler({"Records": [{"dynamodb": {"NewImage": step}}, {"dynamodb": {"NewImage": lease}}]})
-    assert out == {"written": 1}
-    key = s3.list_objects_v2(Bucket="audit")["Contents"][0]["Key"]
-    row = json.loads(s3.get_object(Bucket="audit", Key=key)["Body"].read())
-    assert row["run"] == "demo/run-1" and row["tenant"] == "demo" and row["cost_micros"] == 100
+    refunded = {**step, "sk": {"S": "STEP#000001"}, "state": {"S": "IN_FLIGHT"}}  # deleted by a refund / --not-ran
+    out = writer.handler({"Records": [
+        {"eventName": "MODIFY", "dynamodb": {"NewImage": step}},
+        {"eventName": "REMOVE", "dynamodb": {"OldImage": refunded, "ApproximateCreationDateTime": 1797638000}},
+    ]})
+    assert out == {"written": 2}
+    rows = [json.loads(line) for o in s3.list_objects_v2(Bucket="audit")["Contents"]
+            for line in s3.get_object(Bucket="audit", Key=o["Key"])["Body"].read().decode().splitlines()]
+    by_step = {r["step"]: r for r in rows}
+    assert by_step[0]["state"] == "COMPLETED" and by_step[0]["tenant"] == "demo" and by_step[0]["cost_micros"] == 100
+    assert by_step[0]["attempt"] and by_step[1]["state"] == "REFUNDED"
 
     gw.budget.clock = lambda: 10**12  # far future: every lease is expired
     assert reclaim.reclaim(ddb, TABLE, gw.budget) == {"leases_released": 1, "micros_returned": 99_900, "stale_steps_marked_unknown": 0, "failed": 0}
@@ -290,7 +295,7 @@ def test_only_known_notifications_pass(agent):
 def test_bridge_keeps_step_number_when_call_did_not_settle(agent):
     sent = []
     responses = iter([RuntimeError("network down"),
-                      {"jsonrpc": "2.0", "id": 1, "error": {"code": gw_module.RETRYABLE, "message": "throttled"}},
+                      gw_module.rpc_error(1, gw_module.RETRYABLE, "throttled"),
                       {"jsonrpc": "2.0", "id": 1, "result": {}}])
     def send(msg):
         sent.append(msg["params"]["_meta"]["leasegate/step"])

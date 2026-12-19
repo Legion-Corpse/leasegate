@@ -1,0 +1,19 @@
+{
+  "mode": "aws",
+  "runs_per_scenario": 2,
+  "passed": true,
+  "scenarios": {
+    "release_race": {
+      "passed": true,
+      "seconds": 2.29,
+      "runs": 2,
+      "invariant": {
+        "cap": 100000000,
+        "available": 83350100,
+        "lease_remaining": 0,
+        "spent": 16649900,
+        "holds": true
+      }
+    }
+  }
+}

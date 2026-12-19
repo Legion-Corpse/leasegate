@@ -5,14 +5,14 @@
   "scenarios": {
     "budget_race": {
       "passed": true,
-      "seconds": 41.66,
+      "seconds": 42.9,
       "calls": 300,
-      "refused_budget": 197,
+      "refused_budget": 190,
       "invariant": {
         "cap": 500000,
-        "available": 294000,
+        "available": 280000,
         "lease_remaining": 0,
-        "spent": 206000,
+        "spent": 220000,
         "holds": true
       }
     }

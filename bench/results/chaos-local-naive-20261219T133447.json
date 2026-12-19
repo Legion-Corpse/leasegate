@@ -1,0 +1,67 @@
+{
+  "mode": "local-naive",
+  "runs_per_scenario": 30,
+  "passed": false,
+  "scenarios": {
+    "duplicate_retries": {
+      "passed": false,
+      "seconds": 7.23,
+      "steps": 90,
+      "executions": 270,
+      "steps_run_more_than_once": 90
+    },
+    "kill_midrun": {
+      "passed": false,
+      "seconds": 5.37,
+      "runs": 30,
+      "duplicate_side_effects": 61,
+      "replay_mismatches": 30
+    },
+    "upstream_timeout": {
+      "passed": false,
+      "seconds": 6.35,
+      "calls": 30,
+      "timed_out": 2,
+      "unknown_surfaced": 0,
+      "blind_retry_refused": 0,
+      "agent_saw": {
+        "first: upstream error: timeout waiting for upstream | retry: upstream error: timeout waiting for upstream": 2
+      },
+      "unexpected": 0
+    },
+    "args_mismatch": {
+      "passed": false,
+      "seconds": 1.22,
+      "runs": 30,
+      "refused": 0
+    },
+    "runaway_loops": {
+      "passed": false,
+      "seconds": 21.5,
+      "agents": 30,
+      "contained": 0,
+      "stopped_at_call": {
+        "50+": 30
+      }
+    },
+    "release_race": {
+      "passed": "n/a",
+      "seconds": 2.79,
+      "runs": 30,
+      "cap": 50000000,
+      "available": 44274200,
+      "spent": 5725800,
+      "over_cap_micros": 0
+    },
+    "budget_race": {
+      "passed": true,
+      "seconds": 4.71,
+      "calls": 300,
+      "refused_budget": 0,
+      "cap": 50000000,
+      "available": 43674200,
+      "spent": 6325800,
+      "over_cap_micros": 0
+    }
+  }
+}
