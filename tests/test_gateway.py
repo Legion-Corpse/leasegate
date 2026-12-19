@@ -480,3 +480,14 @@ def test_shape_keeps_ids_paths_and_dates_but_drops_counters_and_timestamps():
     assert sh("s", {"q": "https://x.io/users/1"}) != sh("s", {"q": "https://x.io/users/2"})
     assert sh("s", {"q": "flights on Dec 20"}) != sh("s", {"q": "flights on Dec 21"})
     assert sh("s", {"q": "東京 ホテル"}) != sh("s", {"q": "서울 맛집"})
+
+
+def test_upstream_error_details_stay_in_the_logs(gw, agent):
+    from leasegate.forward import UpstreamError, UpstreamNotExecuted
+    secret = "arn:aws:lambda:us-east-1:123456789012:function:internal"
+    for exc in (UpstreamNotExecuted, UpstreamError):
+        def boom(target, msg, key=None, exc=exc):
+            raise exc(f"throttled calling {secret}")
+        gw.forwarder.send = boom
+        resp = call(agent, "echo", {"text": exc.__name__}, run=f"leak-{exc.__name__}")
+        assert "error" in resp and secret not in json.dumps(resp)

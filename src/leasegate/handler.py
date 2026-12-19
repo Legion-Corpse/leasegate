@@ -245,7 +245,7 @@ class Gateway:
         except UpstreamNotExecuted as e:
             if not refund():
                 return stuck
-            return refuse(RETRYABLE, f"upstream did not run the call ({e}); retry the same step")
+            return refuse(RETRYABLE, "upstream did not run the call; retry the same step", error=str(e)[:200])
         except UpstreamError as e:
             self._mark_unknown(srun, step, attempt, e, cost)
             return refuse(UPSTREAM_UNKNOWN, "upstream outcome unknown; step needs reconciliation", error=str(e)[:200])
@@ -306,9 +306,11 @@ def handler(event, context):
     remaining = getattr(context, "get_remaining_time_in_millis", None)
     try:
         resp = _get_gateway().handle(caller, msg, remaining)
-    except UpstreamError as e:
+    except UpstreamError:
         # Only reachable for pass-through methods; tools/call handles its own upstream errors.
-        return _http(200, rpc_error(msg_id, UPSTREAM_UNKNOWN, str(e)))
+        # Upstream error text can name ARNs or hosts: log it, don't return it.
+        log.exception("upstream error on pass-through")
+        return _http(200, rpc_error(msg_id, UPSTREAM_UNKNOWN, "upstream error"))
     except Exception:
         # A 500 looks like a transport failure, which clients retry blindly. Say what happened instead.
         log.exception("unhandled error")

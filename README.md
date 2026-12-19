@@ -134,7 +134,7 @@ It costs nothing extra, because it replaces the exact-match key. The traces are 
 
 ## Testing
 
-**81 tests** (pytest + moto) cover:
+**82 tests** (pytest + moto) cover:
 - every budget path and the invariant, under 16-thread contention;
 - conflict retries;
 - tenant and agent isolation;
