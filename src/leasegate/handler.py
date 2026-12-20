@@ -10,7 +10,7 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-from .breaker import Breaker, LoopDetected
+from .breaker import Breaker, LoopDetected, RateLimited
 from .budget import Budget, BudgetExhausted, Contention, PreconditionFailed
 from .forward import Forwarder, UpstreamError, UpstreamNotExecuted
 from .journal import Journal, StepConflict
@@ -29,6 +29,7 @@ UPSTREAM_UNKNOWN = -32004
 LOOP_DETECTED = -32005
 RETRYABLE = -32006  # nothing ran and nothing was charged; safe to retry the same step
 UPSTREAM_REFUSED = -32008  # nothing ran and nothing was charged; the tool refused it, so don't retry
+RATE_LIMITED = -32009  # nothing ran and nothing was charged; retry the same step after data.retry_after_s
 METHOD_NOT_ALLOWED = -32601
 INVALID_PARAMS = -32602
 INVALID_REQUEST = -32600
@@ -50,18 +51,24 @@ NOTIFICATIONS = {"notifications/initialized", "notifications/cancelled"}
 
 def load_config(config_dir=CONFIG_DIR):
     cfg = json.loads((config_dir / "gateway.json").read_text())
+    def positive_int(v):
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 1
+    rl = cfg.get("rate_limit")
+    if not (isinstance(rl, dict) and positive_int(rl.get("max_calls")) and positive_int(rl.get("window_s"))):
+        raise ValueError("rate_limit needs positive integer max_calls and window_s")
     for a in cfg["agents"].values():
         # Keys are RUN#<tenant>/<run>: a "/" in a tenant would let two tenants' keys collide.
         if "/" in a["tenant"]:
             raise ValueError(f"tenant {a['tenant']!r} must not contain '/'")
+        if "max_calls" in a and not positive_int(a["max_calls"]):
+            raise ValueError(f"agent {a['name']!r}: max_calls must be a positive integer")
     # Fail at cold start, not after a call was claimed and charged.
     for name, t in cfg["tools"].items():
         if t.get("server") not in cfg["servers"]:
             raise ValueError(f"tool {name!r} names unknown server {t.get('server')!r}")
         if not isinstance(t.get("cost_micros"), int) or isinstance(t["cost_micros"], bool) or t["cost_micros"] < 0:
             raise ValueError(f"tool {name!r} needs a non-negative integer cost_micros")
-        if "max_repeats" in t and not (isinstance(t["max_repeats"], int) and not isinstance(t["max_repeats"], bool)
-                                       and t["max_repeats"] >= 1):
+        if "max_repeats" in t and not positive_int(t["max_repeats"]):
             raise ValueError(f"tool {name!r}: max_repeats must be a positive integer")
     if cfg.get("default_server") not in cfg["servers"]:
         raise ValueError("default_server must name a server")
@@ -139,7 +146,8 @@ class Gateway:
 
         method = msg["method"]
         if method == "tools/call":
-            return self._tools_call(msg_id, msg, agent, tenant, remaining_ms)
+            return self._tools_call(msg_id, msg, agent, tenant, remaining_ms,
+                                    agent_cfg.get("max_calls", self.cfg["rate_limit"]["max_calls"]))
         if method == "leasegate/closeRun":
             params = msg.get("params")
             run = params.get("run") if isinstance(params, dict) else None
@@ -163,21 +171,26 @@ class Gateway:
             result["tools"] = [t for t in result["tools"] if isinstance(t, dict) and t.get("name") in self.cfg["tools"]]
         return resp
 
-    def _claim(self, run, step, h, shape, agent, tenant, tool, cost):
-        """Claim, loop-check and pay for a step in one transaction. Returns (attempt id, window item, None)
-        if we own the step, or (None, None, stored outcome) for a replay.
-        Raises StepConflict, LoopDetected, BudgetExhausted, Contention, PermissionError."""
+    def _claim(self, run, step, h, shape, agent, tenant, tool, cost, max_calls):
+        """Claim, loop-check, rate-limit and pay for a step in one transaction. Returns (attempt id, counter
+        items, None) if we own the step, or (None, None, stored outcome) for a replay.
+        Raises StepConflict, LoopDetected, RateLimited, BudgetExhausted, Contention, PermissionError."""
         attempt = uuid.uuid4().hex
         limit = self.cfg["tools"][tool].get("max_repeats")  # e.g. a polling tool may repeat more
         window = self.breaker.window_update(run, shape, limit)
+        rate_window_s = self.cfg["rate_limit"]["window_s"]
+        rate, rate_ends_at = self.breaker.rate_update(tenant, agent, max_calls, rate_window_s, run, step)
         put = self.journal.claim_put(run, step, h, agent, tenant, tool, attempt, cost, window["Update"]["Key"]["sk"]["S"])
         for _ in range(3):
             try:
-                self.budget.charge(tenant, run, cost, pre=[put, window], agent=agent)
-                return attempt, window, None
+                # The step Put goes first: a replay fails it, so it is answered whatever the counters say.
+                self.budget.charge(tenant, run, cost, pre=[put, window, rate], agent=agent)
+                return attempt, [window, rate], None
             except PreconditionFailed as e:
-                if e.index != 0:
+                if e.index == 1:
                     raise self.breaker.tripped(limit) from e
+                if e.index == 2:
+                    raise self.breaker.rate_limited(max_calls, rate_window_s, rate_ends_at) from e
             item = self.journal.get(run, step)
             if item is None:
                 continue  # the claim was refunded between our write and our read; try again
@@ -194,7 +207,7 @@ class Gateway:
             # is not IN_FLIGHT-and-ours any more; retries are still blocked or handled by the new attempt.
             log.exception("mark_unknown did not apply")
 
-    def _tools_call(self, msg_id, msg, agent, tenant, remaining_ms=None):
+    def _tools_call(self, msg_id, msg, agent, tenant, remaining_ms=None, max_calls=None):
         t0 = time.perf_counter()
         params = msg.get("params")
         if not isinstance(params, dict):
@@ -228,15 +241,18 @@ class Gateway:
         # rephrases or bumps a counter in the same request is still one loop (bench/loops/eval.py).
         srun, h = scoped_run(tenant, run), exact_signature(tool, args)
         try:
-            attempt, window, replay = self._claim(srun, step, h, shape_signature(tool, args), agent, tenant, tool, cost)
+            attempt, counters, replay = self._claim(srun, step, h, shape_signature(tool, args), agent, tenant, tool, cost,
+                                                    max_calls or self.cfg["rate_limit"]["max_calls"])
         except StepConflict as e:
             return refuse(STEP_CONFLICT, f"step {step} is {e.reason}", {"reason": e.reason})
         except LoopDetected as e:
             return refuse(LOOP_DETECTED, str(e))
+        except RateLimited as e:
+            return refuse(RATE_LIMITED, str(e), {"retry_after_s": e.retry_after_s})
         except BudgetExhausted:
             return refuse(BUDGET_EXHAUSTED, "tenant budget exhausted")
         except Contention:
-            return refuse(RETRYABLE, "contention on the tenant budget; retry the same step")
+            return refuse(RETRYABLE, "contention on the claim; retry the same step")
         except PermissionError:
             return refuse(POLICY_DENIED, "run is closed or belongs to another agent")
         if replay is not None:
@@ -248,7 +264,7 @@ class Gateway:
             return {"jsonrpc": "2.0", "id": msg_id, **replay}
 
         # From here we own a claimed, paid step. Anything that stops before the tool runs must refund it.
-        undo = [self.journal.claim_delete(srun, step, attempt), Breaker.window_undo(window)]
+        undo = [self.journal.claim_delete(srun, step, attempt), *map(Breaker.window_undo, counters)]
 
         def refund():
             """True if the step was unclaimed and the cost returned."""

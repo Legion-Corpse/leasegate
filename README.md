@@ -6,21 +6,22 @@
 
 AI agents call tools: search APIs, payment APIs, anything with a side effect or a price. When an agent crashes and restarts, retries after a timeout, or gets stuck, it repeats those calls. LeaseGate sits between the agent and its tools and makes the repeats safe.
 
-It is a serverless gateway on AWS for MCP (Model Context Protocol) tool calls, built on Lambda, DynamoDB transactions, API Gateway and CDK. Every `tools/call` passes four checks before it reaches a tool:
+It is a serverless gateway on AWS for MCP (Model Context Protocol) tool calls, built on Lambda, DynamoDB transactions, API Gateway and CDK. Every `tools/call` passes five checks before it reaches a tool:
 
 1. **Policy (Cedar, fail-closed):** may this agent call this tool with these arguments?
 2. **Step journal:** has this step already run? Then return the recorded result instead of running it again.
 3. **Spend cap (escrow leases):** can the tenant afford it? The cap holds under concurrency, with no lock server.
 4. **Loop breaker:** is the agent repeating itself, even with reworded requests?
+5. **Rate limit:** is this agent over its calls per minute? Checks 2 to 5 commit in one DynamoDB transaction.
 
 | Result | Measured |
 |---|---|
-| Gateway overhead (warm, inside the Lambda, excluding the tool) | **23.7 ms p99**, 19.1 ms p50 on the deployed stack. The first version had a 58.1 ms p99 |
+| Gateway overhead (warm, inside the Lambda, excluding the tool) | **28.9 ms p99**, 19.3 ms p50 on the deployed stack. The first version had a 58.1 ms p99 |
 | Duplicate side effects under crash, retry and timeout chaos | LeaseGate: **0** in 7 fault scenarios on real AWS. A naive gateway with the same policy and budget check: **270 executions for 90 steps**, 61 duplicate charges after crashes, **$0.028 over a $0.50 cap** |
 | Hard spend cap under concurrency (real DynamoDB) | $0.30 left in the budget, 20 concurrent runs wanting $0.40: **exactly $0.300000 spent, 50 calls refused** |
 | Runaway loops | **20/20** stopped at call 6 on AWS. Offline: 86% of synthetic stuck agents caught, 0 false positives, but 0% of two kinds written after the rule was frozen ([where it fails](#loop-detection-what-works-and-what-doesnt)) |
 | Real model, local | gemma3 4B through the bridge: crash and restart replayed 3 steps and charged once; the budget stopped it at exactly $0.02. It escaped the loop breaker by changing a date in every query |
-| Cost | **~$0 idle**, about $6 per million calls (estimate below) |
+| Cost | **~$0 idle**, about $7.30 per million calls (estimate below) |
 
 Raw results for every number are in [`bench/results/`](bench/results/). How it works, and why: **[docs/DESIGN.md](docs/DESIGN.md)**.
 
@@ -95,7 +96,7 @@ flowchart LR
 
 ---
 
-## Engineering story: six measured versions
+## Engineering story: measured versions
 
 Every row was measured on the deployed stack with `bench/load.py` (2 closed-loop workers for 120 s, each call a fresh step) and `bench/insights.py`, which reads the gateway's own per-call log lines and the Lambda `REPORT` lines over the same window. Overhead is time inside the warm gateway handler minus time waiting on the tool. It excludes API Gateway, SigV4 and cold starts; the client columns include all of those. Target: p99 < 35 ms.
 
@@ -106,12 +107,16 @@ Every row was measured on the deployed stack with `bench/load.py` (2 closed-loop
 | v3 | Same code, 512 MB | 2 | 2,735 | 17.8 ms | **21.8 ms** | 142 / 3,132 ms |
 | v4 | Review fixes (bugs 12–19) + shape-based loop detection; keep-alive client | 2 | 3,469 | 18.2 ms | **22.7 ms** | 69 / 83 ms |
 | v5 | Second review: bridge fence map, close-before-charge, counter/timestamp regex | 2 | 3,246 | 20.2 ms | **25.3 ms** | 73 / 88 ms |
-| v6 (live) | Third review + batch review: bugs 20–42, 600 s loop window, alarms, PITR. The live stack also has security-audit fixes 43–46 (no extra DynamoDB calls; not re-measured) | 2 | 3,126 | 19.1 ms | **23.7 ms** | 75 / 103 ms |
+| v6 | Third review + batch review: bugs 20–42, 600 s loop window, alarms, PITR | 2 | 3,126 | 19.1 ms | **23.7 ms** | 75 / 103 ms |
+| v6 + audit | Security-audit fixes 43–46 (no extra DynamoDB calls), measured as a control in the same hour as v7 | 2 | 3,160 | 19.0 ms | **24.4 ms** | 74 / 100 ms |
+| v7a | Per-agent rate limit: one counter item per agent, a 4th item in the claim transaction | 2 | 2,740 | 19.7 ms | **39.5 ms** (missed) | 75 / 168 ms |
+| v7 (live) | Counter split into 4 shards picked by a hash of (run, step) | 2 | 3,202 | 19.3 ms | **28.9 ms** | 74 / 93 ms |
 
 - **v1 → v2 (−47% p99).** The hot path was claim-and-debit transaction, then loop-window update, then complete, all sequential. Moving the loop count into the transaction as a conditional third item removed a round trip. It also removed the refund a tripped breaker used to need, because a tripped call is now never claimed. The price: the window became fixed rather than sliding, so a loop that straddles a window boundary gets up to 10 calls through instead of 5.
 - **v2 → v3.** On Lambda, more memory also means more CPU and network. The p90 → p99 tail nearly vanished, for about $0.09 more per million calls.
 - **v3 → v4.** Independent reviews found 8 more bugs, each proven with a failing test first. The worst let a retried call charge a card twice through the bridge. Fixing them cost about 1 ms at p99. Switching the client to a keep-alive pool removed a per-call TCP+TLS handshake, which was the 3-second client tail.
 - **v4 → v6.** Two more review rounds added a regex pass over string arguments and a few conditions, with no extra round trips. Each row is a single 120 s run. Two v6 runs a few hours apart, with no hot-path change between them, measured 27.4 and 23.7 ms p99, so differences of a few ms between v4, v5 and v6 are noise.
+- **v6 → v7 (rate limit, +4.5 ms p99).** A per-agent counter is shared by all of an agent's runs, so two workers' claim transactions collided on it: DynamoDB reported 37 `TransactionConflict`s per run against 0 for the control, and each one cost a backoff and a retry at the tail. Splitting the counter into 4 shards changed nothing at first (39.4 ms twice, `insights-20261220T141236.json` and `insights-20261220T142238.json`). Logging the cancellation reasons showed every conflict still on a counter item. The shard came from `crc32(run#step)`, and CRC is linear: two runs whose ids differ in one character, at the same step, land on the same shard. The load workers run in lockstep: two such run ids shared a shard at 300 of 400 steps. With blake2b they share one about 1 time in 4, and p99 came back to 28.9 ms (bug 47). DynamoDB's own transaction p99 grew 1.5 ms with the extra item.
 - **Cold start (v6):** 2 cold starts per run, about 240 ms of init each (Python, boto3, Cedar), from the gateway's `REPORT` lines. Each worker's first call took up to 1.7 s end to end, including assuming the agent role.
 
 **Under overload** (4 workers, about 75 req/s offered, against a new account's 10 concurrent Lambda executions), the system shed load safely:
@@ -143,7 +148,7 @@ The traces are synthetic, so the comparison between detectors is the claim, not 
 
 ## Testing
 
-**127 tests** (pytest + moto + Hypothesis), run in CI with `cdk synth` and a local chaos pass. None need an AWS account.
+**137 tests** (pytest + moto + Hypothesis), run in CI with `cdk synth` and a local chaos pass. None need an AWS account.
 - **Escrow protocol as a state machine (Hypothesis):** random interleavings of charges, refunds, closes, reclaims and budget changes across tenants and runs. After every step it checks the invariant, that no balance is negative, and that every "budget exhausted" was justified. Re-introducing an old bug makes it fail with a minimal counterexample.
 - **Edge cases from four review passes and a security audit:** each found bug has its failing-first test. Examples: the bridge losing an HTTP response, unparseable bodies (non-UTF-8, `NaN`, 5,000-digit numbers), stale operator resolves, Cedar value forging, quadratic regex backtracking, tool fields that bypassed policy, throttling past botocore's retries.
 - Every budget path under 16-thread contention, conflict retries, tenant and agent isolation, closed runs, refunds, the deadline check, the stale-step sweep, the audit writer, and botocore's retry token.
@@ -182,13 +187,13 @@ Estimates at us-east-1 on-demand list prices, checked when this was written. The
 | HTTP API | $1.00 / M requests | 1 request | $1.00 |
 | Gateway Lambda (arm64, 512 MB, 33 ms measured p50) | $0.20 / M + $0.0000133 / GB-s | 1 invoke, 0.017 GB-s | ~$0.40 |
 | Mock tool Lambda (128 MB, ~12 ms) | same | 1 invoke | ~$0.22 |
-| DynamoDB writes | $0.625 / M WRU | ~7 WRU: claim + loop window + debit transaction (3 items × 2), complete 1 | ~$4.38 |
+| DynamoDB writes | $0.625 / M WRU | ~9 WRU: claim + loop window + rate counter + debit transaction (4 items × 2), complete 1 | ~$5.63 |
 | Streams → S3 → Athena | stream reads by Lambda are free; S3 PUT per batch | batched | ~$0.05 |
-| **Total** | | | **≈ $6.05** |
+| **Total** | | | **≈ $7.30** |
 
-A chunk draw (once per $0.10 of spend per run) adds a fourth transactional item, and large results make the `complete` write bigger than 1 KB. Point-in-time recovery adds about $0.20 per GB-month of table, which is cents at this size.
+A chunk draw (once per $0.10 of spend per run) adds a fifth transactional item, and large results make the `complete` write bigger than 1 KB. Point-in-time recovery adds about $0.20 per GB-month of table, which is cents at this size.
 
-The transaction doubles the write cost of the claim and the debit. That buys "claimed if and only if paid". Folding the loop window into the transaction costs one more WRU per call (≈ $0.63/M) and saved ~27 ms at p99: latency bought with money, on purpose.
+The transaction doubles the write cost of the claim and the debit. That buys "claimed if and only if paid". Folding the loop window into the transaction costs one more WRU per call (≈ $0.63/M) and saved ~27 ms at p99: latency bought with money, on purpose. The rate counter rides in the same transaction for the same reason: two more WRU (≈ $1.25/M), no extra round trip.
 
 **Idle: about $0.** There are no always-on resources. The reclaimer runs every 15 minutes (about 2,900 invocations a month, inside the free tier). Logs are kept 7 days; audit objects expire after a year.
 
@@ -301,7 +306,7 @@ tests/              pytest + moto; test_edge_cases.py (review findings), test_es
 - **A never-closed run restarted after 30 days** would re-run its expired completed steps. Refusing leases older than the retention period would close that gap.
 - **The loop breaker is per run, and per shape.** An agent that varies a meaningful argument, or starts a fresh run for every call, is bounded only by the tenant's spend cap.
 - **Trust boundaries are the account's.** Agent roles trust the account root, so any principal allowed `sts:AssumeRole` on them can act as an agent. An HTTP API has no resource policy, so other accounts are refused inside the gateway, after costing an invocation. Refusals aren't metered by the spend cap; the 50 req/s stage throttle is shared.
-- **No per-agent rate limits.** The 50 req/s stage throttle is shared, so one agent can cause 429s for every tenant. Per-agent quotas need a REST API usage plan.
+- **The per-agent rate limit doesn't protect the front door.** It counts `tools/call`s that reach the claim (600 a minute by default, `max_calls` per agent), in fixed windows, so up to 2× across a boundary. Policy refusals, replays and other methods aren't counted, and every request still uses the shared 50 req/s stage throttle and Lambda concurrency before the gateway can refuse it. One agent can still cause 429s for every tenant; a per-key front-door quota needs a REST API usage plan.
 - **The HTTPS forward has a total deadline on the body only.** A tool server that trickles its headers can still hold a call until the Lambda's 20 s limit.
 - **The audit trail isn't tamper-evident.** Rows are plain S3 objects (no Object Lock, no hash chain), and policy refusals live only in 7-day logs.
 - **The reclaimer scans the table.** That's fine at portfolio scale; past a few GB, switch to the sparse GSI in [DESIGN.md](docs/DESIGN.md#design-decisions).

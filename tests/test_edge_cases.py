@@ -294,6 +294,7 @@ def test_bridge_treats_a_tools_own_error_as_a_settled_step(gw, ddb):
 
 @pytest.mark.parametrize("refusal,steps,last", [
     (gw_module.rpc_error(1, gw_module.LOOP_DETECTED, "loop"), [0, 0, 0], 1),  # step 0 stays reserved for it
+    (gw_module.rpc_error(1, gw_module.RATE_LIMITED, "slow down", {"retry_after_s": 5}), [0, 0, 0], 1),
     (gw_module.rpc_error(1, gw_module.STEP_CONFLICT, "taken", {"reason": "ARGS_MISMATCH"}), [0, 0, 1], 2)])
 def test_bridge_lifts_a_fence_once_the_gateway_finds_the_call_absent_from_its_step(refusal, steps, last):
     sent, responses = [], iter([RuntimeError("lost before the gateway"), refusal, {"jsonrpc": "2.0", "id": 1, "result": {}}])
@@ -472,3 +473,90 @@ def test_https_body_read_has_a_total_deadline(monkeypatch):
     monkeypatch.setattr(forward, "_opener", type("O", (), {"open": lambda self, req, timeout=None: Drip()})())
     with pytest.raises(UpstreamError, match="took over"):
         forward.Forwarder(timeout_s=1).send("https://tool.example/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call"})
+
+
+# --- per-agent rate limit ---------------------------------------------------------------------------------------
+
+def test_agent_over_its_rate_limit_is_refused_until_the_next_window(gw, ddb):
+    from conftest import lease_totals
+    now = [1_000_030]  # 10 s into a 60 s window
+    gw.breaker.clock, gw.breaker.rate_shards = (lambda: now[0]), 1  # one shard: an exact count to test against
+    gw.cfg["rate_limit"] = {"max_calls": 3, "window_s": 60}
+    gw.budget.create("bench", 1_000_000)
+    demo, bench = LocalClient(gw, DEMO), LocalClient(gw, role_arn("LeaseGateBenchAgent"))
+    for run, step in [("a", 0), ("a", 1), ("b", 0)]:  # the limit is per agent, shared by its runs
+        assert "result" in call(demo, "echo", {"text": f"{run}{step}"}, run, step)
+    spent = lease_totals(ddb, "demo")[1]
+    resp = call(demo, "echo", {"text": "a2"}, "a", 2)
+    assert resp["error"]["code"] == gw_module.RATE_LIMITED and resp["error"]["data"]["retry_after_s"] == 50
+    assert gw.journal.get("demo/a", 2) is None and lease_totals(ddb, "demo")[1] == spent  # not claimed, not charged
+    assert call(demo, "echo", {"text": "a0"}, "a", 0)["result"]["_meta"]["leasegate/replayed"]  # replays still answer
+    assert "result" in call(bench, "echo", {"text": "x"}, "x", 0)  # other agents have their own counter
+    now[0] += 60
+    assert "result" in call(demo, "echo", {"text": "a2"}, "a", 2)
+
+
+def test_refunded_calls_do_not_count_towards_the_rate_limit(gw, monkeypatch):
+    from leasegate.forward import UpstreamNotExecuted
+    gw.cfg["rate_limit"] = {"max_calls": 2, "window_s": 60}
+    gw.breaker.rate_shards = 1
+    demo, real = LocalClient(gw, DEMO), gw.forwarder.send
+
+    def throttled(*a, **kw):
+        raise UpstreamNotExecuted("TooManyRequestsException")
+    monkeypatch.setattr(gw.forwarder, "send", throttled)
+    for _ in range(5):
+        assert call(demo, "echo", {"text": "x"})["error"]["code"] == gw_module.RETRYABLE
+    monkeypatch.setattr(gw.forwarder, "send", real)
+    assert "result" in call(demo, "echo", {"text": "x"}) and "result" in call(demo, "echo", {"text": "y"}, step=1)
+
+
+def test_agent_override_beats_the_default_rate_limit(gw):
+    gw.cfg["rate_limit"] = {"max_calls": 3, "window_s": 60}
+    gw.cfg["agents"]["role/LeaseGateBenchAgent"]["max_calls"] = 1
+    gw.budget.create("bench", 1_000_000)
+    bench = LocalClient(gw, role_arn("LeaseGateBenchAgent"))
+    assert "result" in call(bench, "echo", {"text": "a"}, "x", 0)
+    assert call(bench, "echo", {"text": "b"}, "x", 1)["error"]["code"] == gw_module.RATE_LIMITED
+
+
+def test_runs_in_lockstep_spread_over_rate_shards():
+    from leasegate.breaker import Breaker
+    b = Breaker(TABLE, clock=lambda: 0)
+    shard = lambda run, step: b.rate_update("t", "a", 600, 60, run, step)[0]["Update"]["Key"]["pk"]["S"]
+    same = sum(shard("load-1-0", s) == shard("load-1-1", s) for s in range(400))
+    assert 60 < same < 140  # about 1 in 4, not every step (crc32 put these two runs on one shard always)
+
+
+def test_retry_after_counts_from_the_end_of_the_counted_window():
+    from leasegate.breaker import Breaker
+    now = [119]
+    b = Breaker(TABLE, clock=lambda: now[0])
+    _, ends_at = b.rate_update("t", "a", 5, 60, "r", 0)
+    assert ends_at == 120 and b.rate_limited(5, 60, ends_at).retry_after_s == 1
+    now[0] = 121  # the window rolled over between the write and the refusal
+    assert b.rate_limited(5, 60, ends_at).retry_after_s == 1
+
+
+def test_sharded_rate_limit_admits_exactly_the_agent_limit(gw):
+    def word(n):  # letters only, so the loop breaker sees 60 different shapes
+        return "".join("abcdefghij"[int(d)] for d in str(n))
+    gw.cfg["rate_limit"] = {"max_calls": 10, "window_s": 60}  # 4 shards with limits 3, 3, 2, 2
+    demo = LocalClient(gw, DEMO)
+    codes = [call(demo, "echo", {"text": word(i)}, "r", i).get("error", {}).get("code") for i in range(60)]
+    assert codes.count(None) == 10 and set(codes) == {None, gw_module.RATE_LIMITED}
+    assert call(demo, "echo", {"text": word(60)}, "r", codes.index(gw_module.RATE_LIMITED))["error"]["code"] \
+        == gw_module.RATE_LIMITED  # a retried step keeps its shard
+
+
+@pytest.mark.parametrize("change", [lambda c: c.update(rate_limit={"max_calls": 0, "window_s": 60}),
+                                    lambda c: c.pop("rate_limit"),
+                                    lambda c: c["agents"]["role/LeaseGateDemoAgent"].update(max_calls=True)])
+def test_bad_rate_limit_config_fails_at_load_time(tmp_path, change):
+    from leasegate.handler import CONFIG_DIR, load_config
+    cfg = json.loads((CONFIG_DIR / "gateway.json").read_text())
+    change(cfg)
+    (tmp_path / "policies").mkdir()
+    (tmp_path / "gateway.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError):
+        load_config(tmp_path)

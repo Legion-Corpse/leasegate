@@ -76,6 +76,7 @@ The hot path is **two DynamoDB round trips**: the claim transaction and the comp
 | `-32006` | Nothing ran, nothing charged (tool throttled, budget contention, not enough Lambda time left) | Retry the same step |
 | `-32007` | (inside a replayed result) The tool ran, but its result wasn't kept | Don't re-run; the side effect happened |
 | `-32008` | Nothing ran, nothing charged, and the tool server refused it for good (missing, forbidden, malformed) | Not retry |
+| `-32009` | Nothing ran, nothing charged: the agent is over its per-agent rate limit | Retry the same step after `data.retry_after_s` |
 | `-32601` / `-32602` / `-32603` | Method not allowed / invalid params / internal error | Not retry |
 
 ---
@@ -145,8 +146,8 @@ Only `COMPLETED` steps carry a TTL, so time alone never turns an ambiguous step 
 **Lost responses on the claim itself** can't double-charge. botocore fills in a `ClientRequestToken` for every `TransactWriteItems` call and resends the same token on its own retries, and DynamoDB treats a repeated token as the same transaction (`test_boto_reuses_its_client_request_token_on_retries`).
 
 **The bridge** (`leasegate-bridge`) numbers steps for MCP clients that know nothing about LeaseGate:
-- A step number is used up only when the gateway journaled something at it: a result, a tool's own JSON-RPC error (also a recorded outcome), an unresolved claim, or another call's entry (`ARGS_MISMATCH`). Refusals that write nothing (policy, budget, loop, `-32006`, `-32008`, invalid params) leave it free, so a restarted agent's numbering matches. The two kinds of error are told apart by a marker: every error the gateway itself produces carries `"leasegate/gateway": true` in `error.data`, and a tool's error doesn't (bug 34).
-- A call whose outcome isn't known is **fenced** to its step for the rest of the session. That covers an unresolved step (`-32004`, or `-32003` `IN_FLIGHT`/`UNKNOWN`) and a transport failure, where the gateway may have run the call and the answer was lost. Sending that call again goes to the same step, where it replays or keeps being refused. It never lands on a fresh step where it would run a second time (bugs 12 and 20). A recorded outcome lifts the fence. `ARGS_MISMATCH` lifts it too: another call holds the step, so this one isn't there. A refusal the gateway only gives after finding the step empty (budget, loop, `-32008`) proves the call didn't run, but the step stays reserved for it. Its number is used up, and the call has to run there for a restarted agent to number the same way. It no longer counts as unknown, though, so the run can still be closed (bug 35).
+- A step number is used up only when the gateway journaled something at it: a result, a tool's own JSON-RPC error (also a recorded outcome), an unresolved claim, or another call's entry (`ARGS_MISMATCH`). Refusals that write nothing (policy, budget, loop, rate limit, `-32006`, `-32008`, invalid params) leave it free, so a restarted agent's numbering matches. The two kinds of error are told apart by a marker: every error the gateway itself produces carries `"leasegate/gateway": true` in `error.data`, and a tool's error doesn't (bug 34).
+- A call whose outcome isn't known is **fenced** to its step for the rest of the session. That covers an unresolved step (`-32004`, or `-32003` `IN_FLIGHT`/`UNKNOWN`) and a transport failure, where the gateway may have run the call and the answer was lost. Sending that call again goes to the same step, where it replays or keeps being refused. It never lands on a fresh step where it would run a second time (bugs 12 and 20). A recorded outcome lifts the fence. `ARGS_MISMATCH` lifts it too: another call holds the step, so this one isn't there. A refusal the gateway only gives after finding the step empty (budget, loop, rate limit, `-32008`) proves the call didn't run, but the step stays reserved for it. Its number is used up, and the call has to run there for a restarted agent to number the same way. It no longer counts as unknown, though, so the run can still be closed (bug 35).
 - On exit, the bridge closes the run only if nothing is fenced. Otherwise it leaves the run open and says so: an operator resolves the steps and the agent restarts with the same run id.
 - Calls go out one at a time, in the order the client sends them; parallel tool calls are serialized.
 
@@ -171,6 +172,14 @@ The breaker counts calls of the same **shape** per run, in fixed 10-minute windo
 - case, punctuation, word order and filler words.
 
 Every other number stays, because IDs, paths, dates, hosts, amounts and pages are usually the payload.
+
+### Per-agent rate limit
+
+Each agent may make `max_calls` tool calls per fixed 60 s window (600 by default, set per agent in `gateway.json`). The count is one more conditional `ADD` in the claim transaction, on `AGENT#<tenant>/<agent>#<shard>` / `RATE#<bucket>`, so a refused call (`-32009`, with `retry_after_s`) is never claimed or charged, and a refund takes its count back. The step `Put` is the first item, so a replay is answered even when the agent is over its limit.
+
+The counter is split into 4 shards, chosen by a hash of (run, step), with limits that add up to `max_calls`. One counter made concurrent runs of the same agent collide in their transactions (+15 ms at p99; see the README's engineering story and bug 47). A retried step keeps its shard, so its refusal is stable. The price is that an agent can be refused a little before `max_calls` when one shard fills first.
+
+What it doesn't do: requests reach API Gateway's shared 50 req/s throttle and a Lambda before the counter sees them, so it protects the tools and the table from one agent, not the front door.
 
 ### Choosing the rule offline
 
@@ -265,7 +274,7 @@ Config is validated at cold start. Every tool must name a known server and have 
 **Accepted risks, recorded under limitations in the README:**
 - The agent roles trust the account root. Any principal in the account that may call `sts:AssumeRole` on them can act as that agent.
 - An HTTP API has no resource policy. Signed callers from other accounts are refused by the gateway, but only after they have cost an API Gateway request and a Lambda invocation.
-- Every refusal still costs a request. Spend caps meter tool calls, not traffic, and the 50 req/s stage throttle is shared by all agents: one agent, or a flood from another account, can cause 429s for every tenant. There are no per-agent quotas and no reserved concurrency.
+- Every refusal still costs a request. Spend caps meter tool calls, not traffic, and the 50 req/s stage throttle is shared by all agents: one agent, or a flood from another account, can cause 429s for every tenant. The per-agent rate limit caps tool calls past the claim, not requests at the stage, and there is no reserved concurrency.
 
 ---
 
@@ -298,6 +307,7 @@ One table: `pk` / `sk` string keys, on-demand capacity, point-in-time recovery, 
 | `RUN#<t>/<run>` | `LEASE` | `tenant`, `agent`, `remaining`, `spent`, `expires_at`, `closed` | Never TTL'd while it holds or held money: deleting it would destroy money and allow run-id reuse. An empty lease written by `closeRun` before any charge expires after 30 days |
 | `RUN#<t>/<run>` | `STEP#<n:06d>` | `state`, `args_hash`, `attempt`, `agent`, `tenant`, `tool`, `cost`, `result`, `error`, `started_at`, `ended_at`, `window`, `ttl` | `ttl` (30 days) only once `COMPLETED`; `window` names the loop-breaker item, so `resolve --not-ran` can take the count back |
 | `RUN#<t>/<run>` | `WINDOW#<shape>#<bucket>` | `hits`, `ttl` | Loop-breaker count for one fixed window (`bucket = now // 600`); expires two windows later |
+| `AGENT#<t>/<agent>#<shard>` | `RATE#<bucket>` | `hits`, `ttl` | One of 4 shards of the agent's rate-limit count (`bucket = now // 60`); expires two windows later |
 | `MOCKFX` | `<t>/<run>#<n:06d>` | `calls` | Mock tool's side-effect counter. One constant partition, so IAM pins the mock with `StringEquals` on `dynamodb:LeadingKeys`: the tool server can't touch budgets or journals |
 
 All of a run's items share a partition, so `leasegate show-run <tenant/run>` is a single `Query`.
@@ -376,6 +386,7 @@ Found while building this, through tests, chaos runs and independent design revi
 44. **Fields that Cedar never saw reached the tool.** The gateway forwarded the agent's whole `params` and `_meta`, and policy and the args hash covered only `arguments`. A tool server that read a business value from `_meta` would let an agent get around a rule like `amount_cents <= 5000`. **Fix:** forward only `name`, `arguments`, `progressToken` and the gateway's idempotency key. **Test:** `test_only_what_policy_saw_is_forwarded`.
 45. **A tool server could forge the gateway's marker.** A tool error carrying `data["leasegate/gateway"]` was journaled as is, so the bridge read a settled step as unresolved on every replay and never closed the run. **Fix:** strip the key from tool errors before journaling. **Test:** `test_tool_server_cannot_forge_the_gateway_marker`.
 46. **The HTTPS forward timeout was per socket operation.** A server sending one byte every few seconds could hold the call to the Lambda limit, leaving the step `IN_FLIGHT`. **Fix:** a total deadline on the body read. The header phase is still bounded per operation only. **Test:** `test_https_body_read_has_a_total_deadline`.
+47. **Rate-limit shards chosen with crc32 didn't spread.** Found by the load test before release: sharding the per-agent counter left p99 at 39 ms and the conflict count unchanged. CRC is linear, so runs whose ids differ in one character usually map to the same shard at the same step (300 of 400 steps in the test), and lockstep workers kept colliding. **Fix:** blake2b. **Test:** `test_runs_in_lockstep_spread_over_rate_shards`.
 
 ---
 
@@ -447,7 +458,7 @@ After the first deployment, the whole repo went through independent reviews. Thr
 |---|---|---|
 | Quadratic regex in the loop breaker | medium | **Fixed** (bug 43) |
 | `params` and `_meta` forwarded past Cedar | medium (holds only if a tool reads them) | **Fixed** (bug 44) |
-| One stage-wide throttle and no per-agent quota; no reserved concurrency | medium | **Deferred**, listed as a limitation: per-agent quotas need a REST API usage plan or another table write per request, and reserved concurrency doesn't fit a new account's 10-execution limit |
+| One stage-wide throttle and no per-agent quota; no reserved concurrency | medium | **Partly fixed** afterwards: a per-agent rate limit inside the claim transaction caps tool calls per agent. The stage throttle stays shared (a per-key front-door quota needs a REST API usage plan), and reserved concurrency doesn't fit a new account's 10-execution limit |
 | Other accounts drain the shared throttle before the gateway refuses them | medium | **Deferred** (already an accepted risk): fixing it needs a REST API with a resource policy |
 | Tool server forges the gateway marker | low | **Fixed** (bug 45) |
 | Forward timeout per socket operation | low | **Fixed** for the body (bug 46) |

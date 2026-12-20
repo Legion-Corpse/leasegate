@@ -1,7 +1,7 @@
 {
   "agents": {
     "role/LeaseGateDemoAgent": {"name": "demo-agent", "tenant": "demo"},
-    "role/LeaseGateBenchAgent": {"name": "bench-agent", "tenant": "bench"}
+    "role/LeaseGateBenchAgent": {"name": "bench-agent", "tenant": "bench", "max_calls": 6000}
   },
   "servers": {
     "mock": "lambda:$MOCK_FUNCTION_NAME"
@@ -17,5 +17,6 @@
   "default_server": "mock",
   "forward_timeout_s": 3,
   "breaker": {"max_repeats": 5, "window_s": 600},
+  "rate_limit": {"max_calls": 600, "window_s": 60},
   "lease": {"chunk_micros": 100000, "ttl_s": 900}
 }

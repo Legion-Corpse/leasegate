@@ -1,0 +1,69 @@
+{
+  "mode": "aws",
+  "runs_per_scenario": 50,
+  "passed": true,
+  "scenarios": {
+    "duplicate_retries": {
+      "passed": true,
+      "seconds": 16.19,
+      "steps": 150,
+      "executions": 150,
+      "steps_run_more_than_once": 0,
+      "left_unknown": 0
+    },
+    "kill_midrun": {
+      "passed": true,
+      "seconds": 11.03,
+      "runs": 50,
+      "duplicate_side_effects": 0,
+      "replay_mismatches": 0
+    },
+    "upstream_timeout": {
+      "passed": true,
+      "seconds": 6.57,
+      "calls": 50,
+      "timed_out_and_held": 3,
+      "unexpected": 0
+    },
+    "args_mismatch": {
+      "passed": true,
+      "seconds": 3.89,
+      "runs": 50,
+      "refused": 50
+    },
+    "runaway_loops": {
+      "passed": true,
+      "seconds": 8.54,
+      "agents": 50,
+      "contained": 50,
+      "stopped_at_call": {
+        "6": 50
+      }
+    },
+    "release_race": {
+      "passed": true,
+      "seconds": 10.71,
+      "runs": 50,
+      "invariant": {
+        "cap": 100000000,
+        "available": 75094400,
+        "lease_remaining": 0,
+        "spent": 24905600,
+        "holds": true
+      }
+    },
+    "budget_race": {
+      "passed": true,
+      "seconds": 15.15,
+      "calls": 500,
+      "refused_budget": 0,
+      "invariant": {
+        "cap": 100000000,
+        "available": 74094400,
+        "lease_remaining": 0,
+        "spent": 25905600,
+        "holds": true
+      }
+    }
+  }
+}

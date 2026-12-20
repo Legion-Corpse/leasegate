@@ -12,10 +12,10 @@ import sys
 from .client import SignedClient, session_for
 
 
-BUDGET_EXHAUSTED, STEP_CONFLICT, UPSTREAM_UNKNOWN, LOOP_DETECTED, RETRYABLE, UPSTREAM_REFUSED = (
-    -32002, -32003, -32004, -32005, -32006, -32008)
+BUDGET_EXHAUSTED, STEP_CONFLICT, UPSTREAM_UNKNOWN, LOOP_DETECTED, RETRYABLE, UPSTREAM_REFUSED, RATE_LIMITED = (
+    -32002, -32003, -32004, -32005, -32006, -32008, -32009)
 # Refusals the gateway only gives after finding nothing of this call at the step (it checks the step first).
-_NOT_AT_STEP = {BUDGET_EXHAUSTED, LOOP_DETECTED, UPSTREAM_REFUSED}
+_NOT_AT_STEP = {BUDGET_EXHAUSTED, LOOP_DETECTED, UPSTREAM_REFUSED, RATE_LIMITED}
 
 
 def _held(resp):
@@ -33,14 +33,14 @@ def relay(lines, send, run, start_step=0, out=sys.stdout, fenced=None):
 
     A step number is used up only when the gateway journaled something at it: a result, an unresolved
     claim, or another call's entry (ARGS_MISMATCH). Refusals that write nothing (policy, budget, loop,
-    retryable, invalid) leave it free.
+    rate limit, retryable, invalid) leave it free.
 
     A call whose outcome isn't known is fenced: an unresolved step (-32004, or -32003 IN_FLIGHT/UNKNOWN),
     or a transport failure, where the gateway may have run it and the answer was lost. Whenever the agent
     sends that same call again in this session it goes to the same step, where it either replays or keeps
     being refused; it never lands on a fresh step where it would run a second time. A recorded outcome
-    lifts the fence. A refusal that proves the call isn't journaled at its step (budget, loop, refused
-    upstream) keeps it pinned there, because its number is already used up and the call must run there
+    lifts the fence. A refusal that proves the call isn't journaled at its step (budget, loop, rate limit,
+    refused upstream) keeps it pinned there, because its number is already used up and the call must run there
     for a restarted agent to number the same way, but its outcome is no longer unknown, so the run can
     still be closed. A restarted agent that repeats its call sequence gets the same numbering."""
     step = start_step

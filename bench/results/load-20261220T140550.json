@@ -1,0 +1,17 @@
+{
+  "workers": 2,
+  "seconds": 120.1,
+  "ok": 2738,
+  "errors": {
+    "ProtocolError": 2,
+    "NameResolutionError": 2
+  },
+  "throughput_rps": 22.8,
+  "client_ms": {
+    "p50": 75.0,
+    "p90": 84.8,
+    "p99": 167.7,
+    "max": 1691.5,
+    "mean": 80.3
+  }
+}

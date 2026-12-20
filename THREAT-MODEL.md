@@ -39,8 +39,8 @@ tool server (a demo double with mock side effects). `tests/`, `bench/` and `demo
 - W6 Audit rows that misstate what was charged or refunded. Where: S6. Why: A4.
 
 ## Not wanted
-- N1 Sustained-traffic DoS or shared-throttle exhaustion (no per-agent rate limits, no reserved concurrency).
-  Reason: per-agent quotas need a REST API usage plan or a table write per call, and reserved concurrency does not fit a new account's 10-execution limit; single-request amplification stays in scope under W7. Source: README `Known limitations`; DESIGN `Threat model`, `Review log` (Security audit).
+- N1 Sustained-traffic DoS or shared-throttle exhaustion (the per-agent rate limit counts only tool calls that reach the claim; no reserved concurrency).
+  Reason: a per-key front-door quota needs a REST API usage plan, and reserved concurrency does not fit a new account's 10-execution limit; a call that gets past the per-agent limit (I21) stays in scope; single-request amplification stays in scope under W7. Source: README `Known limitations`; DESIGN `Threat model`, `Review log` (Security audit).
 - N2 Cross-account request cost or throttle drain before the gateway refuses the caller.
   Reason: an HTTP API has no resource policy, so other accounts are refused in the Lambda (`EXPECTED_ACCOUNT_ID`) after one request and one invocation; a REST API costs 3.5x per request. Source: README `Known limitations`; DESIGN `Threat model`, `Review log` (Third round, Security audit).
 - N3 Same-account principals assuming agent roles (`sts:AssumeRole`).
@@ -106,7 +106,8 @@ tool server (a demo double with mock side effects). `tests/`, `bench/` and `demo
   - I12 A step is claimed with `attribute_not_exists(pk)` in the same transaction as its debit. Enforced: `src/leasegate/journal.py` `Journal.claim_put`, `src/leasegate/handler.py` `Gateway._claim`.
   - I13 Only the claiming attempt can finish a step. Enforced: `src/leasegate/journal.py` `Journal._finish`.
   - I14 Replay requires the same args hash and the same agent. Enforced: `src/leasegate/journal.py` `Journal.outcome_of`, `src/leasegate/handler.py` `Gateway._claim`.
-- sinks: STEP and WINDOW items, replayed results
+  - I21 An agent's claimed tool calls per rate window never exceed its `max_calls` (shard limits sum to it; refunds take a count back). Enforced: `src/leasegate/breaker.py` `Breaker.rate_update`, `src/leasegate/handler.py` `Gateway._claim`.
+- sinks: STEP, WINDOW and RATE items, replayed results
 
 ### S5 Operator CLI and bridge
 - paths: `src/leasegate/cli.py`, `src/leasegate/bridge.py`, `src/leasegate/client.py`
