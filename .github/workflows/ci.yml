@@ -16,10 +16,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: requirements-lock.txt
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: pip install -e ".[dev]"
+      - run: pip install -r requirements-lock.txt && pip install -e . --no-deps
       - name: Unit and integration tests (moto, no AWS account needed)
         run: pytest -q
       - name: Chaos harness, local mode

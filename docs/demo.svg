@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="420" viewBox="0 0 980 420" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5">
+<rect width="980" height="420" rx="8" fill="#0d1117"/>
+<circle cx="18" cy="16" r="5" fill="#ff5f56"/><circle cx="34" cy="16" r="5" fill="#ffbd2e"/><circle cx="50" cy="16" r="5" fill="#27c93f"/>
+<text x="964" y="20" fill="#6e7681" text-anchor="end">real output, LLM wait times shortened</text>
+<text opacity="0" x="16" y="56" fill="#e6edf3" xml:space="preserve">$ python demo/llm_agent.py --scenario book    # gemma3:4b via Ollama, local gateway<set attributeName="opacity" to="1" begin="0.30s" fill="freeze"/></text>
+<text opacity="0" x="16" y="74" fill="#7ee787" xml:space="preserve">  step  0 search      executed {"q": "SEA to JFK on Dec 20"} -&gt; result 1 for SEA to JFK on Dec 20<set attributeName="opacity" to="1" begin="1.50s" fill="freeze"/></text>
+<text opacity="0" x="16" y="92" fill="#7ee787" xml:space="preserve">  step  1 add         executed {"a": 1065, "b": 1065} -&gt; 2130<set attributeName="opacity" to="1" begin="2.05s" fill="freeze"/></text>
+<text opacity="0" x="16" y="110" fill="#7ee787" xml:space="preserve">  step  2 charge_card executed {"amount_cents": 2130} -&gt; charged 2130 cents<set attributeName="opacity" to="1" begin="2.60s" fill="freeze"/></text>
+<text opacity="0" x="16" y="128" fill="#d29922" xml:space="preserve">  -- agent process crashed after the charge result (conversation lost) --<set attributeName="opacity" to="1" begin="3.15s" fill="freeze"/></text>
+<text opacity="0" x="16" y="146" fill="#d29922" xml:space="preserve">restarting the agent: fresh LLM conversation, same run id<set attributeName="opacity" to="1" begin="4.75s" fill="freeze"/></text>
+<text opacity="0" x="16" y="164" fill="#79c0ff" xml:space="preserve">  step  0 search      replayed {"q": "SEA to JFK on Dec 20"} -&gt; result 1 for SEA to JFK on Dec 20<set attributeName="opacity" to="1" begin="6.35s" fill="freeze"/></text>
+<text opacity="0" x="16" y="182" fill="#79c0ff" xml:space="preserve">  step  1 add         replayed {"a": 1065, "b": 1065} -&gt; 2130<set attributeName="opacity" to="1" begin="6.90s" fill="freeze"/></text>
+<text opacity="0" x="16" y="200" fill="#79c0ff" xml:space="preserve">  step  2 charge_card replayed {"amount_cents": 2130} -&gt; charged 2130 cents<set attributeName="opacity" to="1" begin="7.45s" fill="freeze"/></text>
+<text opacity="0" x="16" y="218" fill="#d2a8ff" xml:space="preserve">  final: Booking confirmed. Your one-line confirmation is: SEA to JFK - Dec 20 - 2 tickets<set attributeName="opacity" to="1" begin="8.00s" fill="freeze"/></text>
+<text opacity="0" x="16" y="236" fill="#d2a8ff" xml:space="preserve">  restart_repeated_calls=True, charge_card_side_effects=1, distinct_call_shapes=3<set attributeName="opacity" to="1" begin="8.55s" fill="freeze"/></text>
+<text opacity="0" x="16" y="254" fill="#8b949e" xml:space="preserve"><set attributeName="opacity" to="1" begin="9.10s" fill="freeze"/></text>
+<text opacity="0" x="16" y="272" fill="#e6edf3" xml:space="preserve">$ python demo/llm_agent.py --scenario budget  # tenant cap: $0.02<set attributeName="opacity" to="1" begin="9.65s" fill="freeze"/></text>
+<text opacity="0" x="16" y="290" fill="#7ee787" xml:space="preserve">  step  0 charge_card executed {"amount_cents": 120} -&gt; charged 120 cents<set attributeName="opacity" to="1" begin="10.85s" fill="freeze"/></text>
+<text opacity="0" x="16" y="308" fill="#7ee787" xml:space="preserve">  step  1 charge_card executed {"amount_cents": 340} -&gt; charged 340 cents<set attributeName="opacity" to="1" begin="11.40s" fill="freeze"/></text>
+<text opacity="0" x="16" y="326" fill="#7ee787" xml:space="preserve">  step  2 charge_card executed {"amount_cents": 560} -&gt; charged 560 cents<set attributeName="opacity" to="1" begin="11.95s" fill="freeze"/></text>
+<text opacity="0" x="16" y="344" fill="#7ee787" xml:space="preserve">  step  3 charge_card executed {"amount_cents": 780} -&gt; charged 780 cents<set attributeName="opacity" to="1" begin="12.50s" fill="freeze"/></text>
+<text opacity="0" x="16" y="362" fill="#ff7b72" xml:space="preserve">  step  4 charge_card BLOCKED  -32002 {"amount_cents": 910} -&gt; tenant budget exhausted<set attributeName="opacity" to="1" begin="13.05s" fill="freeze"/></text>
+<text opacity="0" x="16" y="380" fill="#d2a8ff" xml:space="preserve">  codes_seen=[-32002], charge_card_side_effects=4, cap_micros=20000, spent_micros=20000<set attributeName="opacity" to="1" begin="13.60s" fill="freeze"/></text>
+<text opacity="0" x="16" y="398" fill="#8b949e" xml:space="preserve"><set attributeName="opacity" to="1" begin="14.15s" fill="freeze"/></text>
+</svg>

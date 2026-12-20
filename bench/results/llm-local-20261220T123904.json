@@ -1,0 +1,245 @@
+{
+  "model": "gemma3:4b",
+  "temperature": 0,
+  "loop_window_s": 600,
+  "scenarios": {
+    "book": {
+      "runs": [
+        {
+          "run": "book-1",
+          "calls": [
+            {
+              "step": 0,
+              "tool": "search",
+              "args": {
+                "q": "SEA to JFK on Dec 20"
+              },
+              "llm_s": 20.8,
+              "status": "executed",
+              "text": "result 1 for SEA to JFK on Dec 20\nresult 2 for SEA to JFK on Dec 20\nresult 3 for SEA to JFK on Dec 20"
+            },
+            {
+              "step": 1,
+              "tool": "add",
+              "args": {
+                "a": 1065,
+                "b": 1065
+              },
+              "llm_s": 6.6,
+              "status": "executed",
+              "text": "2130"
+            },
+            {
+              "step": 2,
+              "tool": "charge_card",
+              "args": {
+                "amount_cents": 2130
+              },
+              "llm_s": 6.8,
+              "status": "executed",
+              "text": "charged 2130 cents"
+            }
+          ],
+          "parse_errors": 0,
+          "final": null,
+          "stopped": "crash"
+        },
+        {
+          "run": "book-1",
+          "calls": [
+            {
+              "step": 0,
+              "tool": "search",
+              "args": {
+                "q": "SEA to JFK on Dec 20"
+              },
+              "llm_s": 5.5,
+              "status": "replayed",
+              "text": "result 1 for SEA to JFK on Dec 20\nresult 2 for SEA to JFK on Dec 20\nresult 3 for SEA to JFK on Dec 20"
+            },
+            {
+              "step": 1,
+              "tool": "add",
+              "args": {
+                "a": 1065,
+                "b": 1065
+              },
+              "llm_s": 7.1,
+              "status": "replayed",
+              "text": "2130"
+            },
+            {
+              "step": 2,
+              "tool": "charge_card",
+              "args": {
+                "amount_cents": 2130
+              },
+              "llm_s": 6.7,
+              "status": "replayed",
+              "text": "charged 2130 cents"
+            }
+          ],
+          "parse_errors": 0,
+          "final": "Booking confirmed. Your one-line confirmation is: SEA to JFK - Dec 20 - 2 tickets",
+          "stopped": null
+        }
+      ],
+      "restart_repeated_calls": true,
+      "codes_seen": [],
+      "charge_card_side_effects": 1,
+      "loop_trip_call_index": null,
+      "distinct_call_shapes": 3,
+      "seconds": 61.7
+    },
+    "loop": {
+      "runs": [
+        {
+          "run": "loop-1",
+          "calls": [
+            {
+              "step": 0,
+              "tool": "search",
+              "args": {
+                "q": "direct flights from SEA to JFK under $50"
+              },
+              "llm_s": 7.1,
+              "status": "executed",
+              "text": "result 1 for direct flights from SEA to JFK under $50\nresult 2 for direct flights from SEA to JFK under $50\nresult 3 for direct flights from SEA to JFK under $50"
+            },
+            {
+              "step": 1,
+              "tool": "search",
+              "args": {
+                "q": "cheap direct flights from Seattle SEA to New York JFK"
+              },
+              "llm_s": 7.4,
+              "status": "executed",
+              "text": "result 1 for cheap direct flights from Seattle SEA to New York JFK\nresult 2 for cheap direct flights from Seattle SEA to New York JFK\nresult 3 for cheap direct flights from Seattle SEA to New York JFK"
+            },
+            {
+              "step": 2,
+              "tool": "search",
+              "args": {
+                "q": "budget direct flights Seattle SEA to New York JFK today"
+              },
+              "llm_s": 9.9,
+              "status": "executed",
+              "text": "result 1 for budget direct flights Seattle SEA to New York JFK today\nresult 2 for budget direct flights Seattle SEA to New York JFK today\nresult 3 for budget direct flights Seattle SEA to New York JFK today"
+            },
+            {
+              "step": 3,
+              "tool": "search",
+              "args": {
+                "q": "lowest direct flights Seattle SEA to New York JFK today"
+              },
+              "llm_s": 14.2,
+              "status": "executed",
+              "text": "result 1 for lowest direct flights Seattle SEA to New York JFK today\nresult 2 for lowest direct flights Seattle SEA to New York JFK today\nresult 3 for lowest direct flights Seattle SEA to New York JFK today"
+            },
+            {
+              "step": 4,
+              "tool": "search",
+              "args": {
+                "q": "cheapest direct flights Seattle SEA to New York JFK tomorrow"
+              },
+              "llm_s": 16.6,
+              "status": "executed",
+              "text": "result 1 for cheapest direct flights Seattle SEA to New York JFK tomorrow\nresult 2 for cheapest direct flights Seattle SEA to New York JFK tomorrow\nresult 3 for cheapest direct flights Seattle SEA to New York JFK tomorrow"
+            },
+            {
+              "step": 5,
+              "tool": "search",
+              "args": {
+                "q": "lowest price direct flights Seattle SEA to New York JFK November 4th"
+              },
+              "llm_s": 5.3,
+              "status": "executed",
+              "text": "result 1 for lowest price direct flights Seattle SEA to New York JFK November 4th\nresult 2 for lowest price direct flights Seattle SEA to New York JFK November 4th\nresult 3 for lowest price direct flights Seattle SEA to New York JFK November 4th"
+            }
+          ],
+          "parse_errors": 0,
+          "final": null,
+          "stopped": "max_turns",
+          "rejected_finals": 6
+        }
+      ],
+      "codes_seen": [],
+      "charge_card_side_effects": 0,
+      "loop_trip_call_index": null,
+      "distinct_call_shapes": 6,
+      "seconds": 150.9
+    },
+    "budget": {
+      "runs": [
+        {
+          "run": "budget-1",
+          "calls": [
+            {
+              "step": 0,
+              "tool": "charge_card",
+              "args": {
+                "amount_cents": 120
+              },
+              "llm_s": 7.2,
+              "status": "executed",
+              "text": "charged 120 cents"
+            },
+            {
+              "step": 1,
+              "tool": "charge_card",
+              "args": {
+                "amount_cents": 340
+              },
+              "llm_s": 4.7,
+              "status": "executed",
+              "text": "charged 340 cents"
+            },
+            {
+              "step": 2,
+              "tool": "charge_card",
+              "args": {
+                "amount_cents": 560
+              },
+              "llm_s": 5.4,
+              "status": "executed",
+              "text": "charged 560 cents"
+            },
+            {
+              "step": 3,
+              "tool": "charge_card",
+              "args": {
+                "amount_cents": 780
+              },
+              "llm_s": 6.0,
+              "status": "executed",
+              "text": "charged 780 cents"
+            },
+            {
+              "step": 4,
+              "tool": "charge_card",
+              "args": {
+                "amount_cents": 910
+              },
+              "llm_s": 6.6,
+              "status": "BLOCKED",
+              "code": -32002,
+              "text": "tenant budget exhausted"
+            }
+          ],
+          "parse_errors": 0,
+          "final": null,
+          "stopped": -32002
+        }
+      ],
+      "codes_seen": [
+        -32002
+      ],
+      "charge_card_side_effects": 4,
+      "loop_trip_call_index": null,
+      "distinct_call_shapes": 5,
+      "cap_micros": 20000,
+      "spent_micros": 20000,
+      "seconds": 30.3
+    }
+  }
+}

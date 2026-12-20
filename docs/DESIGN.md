@@ -451,3 +451,5 @@ After the first deployment, the whole repo went through independent reviews. Thr
 | Other accounts drain the shared throttle before the gateway refuses them | medium | **Deferred** (already an accepted risk): fixing it needs a REST API with a resource policy |
 | Tool server forges the gateway marker | low | **Fixed** (bug 45) |
 | Forward timeout per socket operation | low | **Fixed** for the body (bug 46) |
+
+The dependency check pinned every package in `requirements-lock.txt` (CI installs from it) and looked up all 43 versions in OSV: no known advisories. The Lambda bundle ships only `cedarpy`, pinned to the same version; boto3 comes from the Lambda runtime. [THREAT-MODEL.md](../THREAT-MODEL.md) records the decisions from this round: what counts as a finding, in priority order, and which report classes are closed as accepted risks.

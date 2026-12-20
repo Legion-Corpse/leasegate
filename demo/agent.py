@@ -2,7 +2,7 @@
 
 Deployed stack:
   python demo/agent.py --url <ApiUrl> --role-arn <LeaseGateDemoAgentArn> --run trip-1 --crash-after 2
-  python demo/agent.py --url <ApiUrl> --role-arn <LeaseGateDemoAgentArn> --run trip-1      # restart: 1-2 replay
+  python demo/agent.py --url <ApiUrl> --role-arn <LeaseGateDemoAgentArn> --run trip-1      # restart: steps 0-1 replay
   python demo/agent.py --url <ApiUrl> --role-arn <LeaseGateDemoAgentArn> --run loop-1 --loop
 Local (no AWS account; crash + restart + loop in one process):
   python demo/agent.py --local

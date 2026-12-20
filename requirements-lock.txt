@@ -1,0 +1,45 @@
+# Exact versions CI and the dependency audit use: pip install -r requirements-lock.txt && pip install -e . --no-deps
+# Regenerate from a working .venv: pip freeze --exclude-editable (keep the win32 markers).
+attrs==26.1.0
+aws-cdk-lib==2.279.0
+aws-cdk.asset-awscli-v1==2.2.298
+aws-cdk.asset-node-proxy-agent-v6==2.1.3
+aws-cdk.cloud-assembly-schema==55.7.0
+boto3==1.45.2
+botocore==1.45.2
+cattrs==26.2.1
+cedarpy==4.12.2
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+colorama==0.4.6; sys_platform == "win32"
+constructs==10.8.1
+cryptography==51.0.1
+docker==7.2.0
+hypothesis==6.177.1
+idna==3.22
+iniconfig==2.3.1
+jmespath==1.1.0
+jsii==1.144.0
+MarkupSafe==3.0.4
+moto==5.2.7
+packaging==26.4
+pluggy==1.7.0
+publication==0.0.3
+py-partiql-parser==0.6.3
+pycparser==3.12
+Pygments==2.21.0
+pytest==9.2.0
+python-dateutil==4.0.0
+pywin32==312; sys_platform == "win32"
+PyYAML==6.0.5
+requests==2.34.2
+responses==0.26.3
+s3transfer==0.19.4
+sortedcontainers==2.4.0
+typeguard==2.13.3
+typing_extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.1
+Werkzeug==3.1.9
+xmltodict==1.1.1

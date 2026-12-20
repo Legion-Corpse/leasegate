@@ -24,6 +24,10 @@ It is a serverless gateway on AWS for MCP (Model Context Protocol) tool calls, b
 
 Raw results for every number are in [`bench/results/`](bench/results/). How it works, and why: **[docs/DESIGN.md](docs/DESIGN.md)**.
 
+![A local gemma3 agent books a flight, crashes after paying, restarts and gets the three steps replayed with one charge; a second agent is stopped by the spend cap at exactly $0.02](docs/demo.svg)
+
+<sub>Real output of `demo/llm_agent.py` (`bench/results/llm-local-20261220T123904.json`), with the model's thinking time cut out.</sub>
+
 ```text
 $ python demo/agent.py --local
 run trip-1
@@ -102,7 +106,7 @@ Every row was measured on the deployed stack with `bench/load.py` (2 closed-loop
 | v3 | Same code, 512 MB | 2 | 2,735 | 17.8 ms | **21.8 ms** | 142 / 3,132 ms |
 | v4 | Review fixes (bugs 12–19) + shape-based loop detection; keep-alive client | 2 | 3,469 | 18.2 ms | **22.7 ms** | 69 / 83 ms |
 | v5 | Second review: bridge fence map, close-before-charge, counter/timestamp regex | 2 | 3,246 | 20.2 ms | **25.3 ms** | 73 / 88 ms |
-| v6 (live) | Third review + batch review: bugs 20–42, 600 s loop window, alarms, PITR | 2 | 3,126 | 19.1 ms | **23.7 ms** | 75 / 103 ms |
+| v6 (live) | Third review + batch review: bugs 20–42, 600 s loop window, alarms, PITR. The live stack also has security-audit fixes 43–46 (no extra DynamoDB calls; not re-measured) | 2 | 3,126 | 19.1 ms | **23.7 ms** | 75 / 103 ms |
 
 - **v1 → v2 (−47% p99).** The hot path was claim-and-debit transaction, then loop-window update, then complete, all sequential. Moving the loop count into the transaction as a conditional third item removed a round trip. It also removed the refund a tripped breaker used to need, because a tripped call is now never claimed. The price: the window became fixed rather than sliding, so a loop that straddles a window boundary gets up to 10 calls through instead of 5.
 - **v2 → v3.** On Lambda, more memory also means more CPU and network. The p90 → p99 tail nearly vanished, for about $0.09 more per million calls.
@@ -141,7 +145,7 @@ The traces are synthetic, so the comparison between detectors is the claim, not 
 
 **127 tests** (pytest + moto + Hypothesis), run in CI with `cdk synth` and a local chaos pass. None need an AWS account.
 - **Escrow protocol as a state machine (Hypothesis):** random interleavings of charges, refunds, closes, reclaims and budget changes across tenants and runs. After every step it checks the invariant, that no balance is negative, and that every "budget exhausted" was justified. Re-introducing an old bug makes it fail with a minimal counterexample.
-- **Edge cases from four review passes:** each found bug has its failing-first test. Examples: the bridge losing an HTTP response, unparseable bodies (non-UTF-8, `NaN`, 5,000-digit numbers), stale operator resolves, Cedar value forging, throttling past botocore's retries.
+- **Edge cases from four review passes and a security audit:** each found bug has its failing-first test. Examples: the bridge losing an HTTP response, unparseable bodies (non-UTF-8, `NaN`, 5,000-digit numbers), stale operator resolves, Cedar value forging, quadratic regex backtracking, tool fields that bypassed policy, throttling past botocore's retries.
 - Every budget path under 16-thread contention, conflict retries, tenant and agent isolation, closed runs, refunds, the deadline check, the stale-step sweep, the audit writer, and botocore's retry token.
 
 **Chaos harness** (`bench/chaos/harness.py`) injects faults, then checks the table and the mock tool's side-effect counters. It runs locally on moto, against the deployed stack (capped at 3 requests in flight by the account's 10-execution limit), or against a **naive gateway** (`--naive`). The naive gateway keeps the same IAM lookup, Cedar policy and budget check, but has no journal, no leases and no breaker, and its budget is check-then-debit.
@@ -203,7 +207,7 @@ The transaction doubles the write cost of the claim and the debit. That buys "cl
 ```bash
 python -m venv .venv
 .venv/Scripts/activate            # Windows; source .venv/bin/activate elsewhere
-pip install -e ".[dev]"
+pip install -r requirements-lock.txt && pip install -e . --no-deps   # pinned; or pip install -e ".[dev]"
 
 # Try it without AWS
 python -m pytest
@@ -277,6 +281,9 @@ bench/results/      Raw JSON behind every number in this README
 demo/agent.py       Scripted demo agent
 demo/llm_agent.py   Local LLM (Ollama) agent through the bridge
 docs/DESIGN.md      Request path, invariants, threat model, failure handling, bugs caught, review log
+docs/demo.svg       Recording of demo/llm_agent.py (real output)
+THREAT-MODEL.md     Principals, surfaces, invariants; what security reports are in and out of scope
+requirements-lock.txt  Exact dependency versions for CI and the dependency audit
 tests/              pytest + moto; test_edge_cases.py (review findings), test_escrow_properties.py (Hypothesis)
 ```
 
